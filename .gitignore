@@ -1,0 +1,5 @@
+/dist/
+/packages/
+/driver.json
+*.exe
+.DS_Store

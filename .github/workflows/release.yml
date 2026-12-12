@@ -1,0 +1,51 @@
+# Pushing a tag vX.Y.Z (matching manifest.json's version) publishes the
+# driver: a package per platform plus driver.json, which Docklet downloads.
+# Pure Go: every platform builds here with zero ODBC / FreeTDS dependencies.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p packages
+          for target in darwin:arm64:darwin-arm64 darwin:amd64:darwin-x64 linux:amd64:linux-x64 windows:amd64:windows-x64 windows:arm64:windows-arm64; do
+            os="${target%%:*}"; rest="${target#*:}"; arch="${rest%%:*}"; platform="${rest#*:}"
+            ./scripts/package.sh "$os" "$arch"
+            tar -czf "packages/docklet-driver-mssql-$version-$platform.tar.gz" -C dist/mssql .
+          done
+      - run: python3 scripts/driver_entry.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" packages/*.tar.gz > driver.json
+      - run: cat driver.json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" packages/*.tar.gz driver.json --title "$GITHUB_REF_NAME" \
+            --notes "SQL Server driver for Docklet $GITHUB_REF_NAME. Pure Go (go-mssqldb), no ODBC or FreeTDS needed. Supports SQL Server 2012–2022 and Azure SQL."
