@@ -1,4 +1,4 @@
-module github.com/SliverKeigo/docklet-ext-mssql
+module github.com/docklet-db/docklet-ext-mssql
 
 go 1.25.6
 

@@ -1,6 +1,6 @@
 # docklet-ext-mssql
 
-[Docklet](https://github.com/SliverKeigo/docklet-app) 的独立 **Microsoft SQL Server** 数据库驱动。
+[Docklet](https://github.com/docklet-db/docklet-app) 的独立 **Microsoft SQL Server** 数据库驱动。
 
 纯 Go 实现（基于官方 [go-mssqldb](https://github.com/microsoft/go-mssqldb)），无需安装 ODBC 驱动、FreeTDS 或 CGo 运行时，跨 macOS / Windows / Linux 开箱即用。
 
