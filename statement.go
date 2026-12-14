@@ -184,8 +184,8 @@ func isMutation(sql string) bool {
 }
 
 func returnsRows(sql string) bool {
-	k := firstKeyword(sql)
-	if k == "SELECT" || k == "WITH" || k == "EXPLAIN" || k == "VALUES" {
+	switch firstKeyword(sql) {
+	case "SELECT", "WITH", "EXPLAIN", "VALUES", "EXEC", "EXECUTE", "DBCC":
 		return true
 	}
 	// DML with OUTPUT clause returns a result set in T-SQL.
@@ -223,27 +223,74 @@ func transactionControl(sql string) string {
 	return kind
 }
 
-// stripExplain strips a Docklet synthetic `EXPLAIN [ANALYZE]` prefix so the driver can run
+func isSQLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '\f' || b == '\v'
+}
+
+func startsSQLComment(s string) bool {
+	return len(s) >= 2 && ((s[0] == '-' && s[1] == '-') || (s[0] == '/' && s[1] == '*'))
+}
+
+// skipLeadingTrivia skips a leading UTF-8 BOM, ASCII whitespace, -- line comments,
+// and /* ... */ (including nested) block comments.
+func skipLeadingTrivia(s string) string {
+	i, n := 0, len(s)
+	if strings.HasPrefix(s, "\xef\xbb\xbf") {
+		i = 3
+	}
+	for i < n {
+		b := s[i]
+		if isSQLSpace(b) {
+			i++
+		} else if b == '-' && i+1 < n && s[i+1] == '-' {
+			for i += 2; i < n && s[i] != '\n'; i++ {
+			}
+		} else if b == '/' && i+1 < n && s[i+1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+		} else {
+			break
+		}
+	}
+	return s[i:]
+}
+
+// stripExplain strips a Docklet synthetic `EXPLAIN [ANALYZE|ANALYSE]` prefix so the driver can run
 // T-SQL `SET SHOWPLAN_TEXT ON` (estimate) or `SET STATISTICS PROFILE ON` (actual) safely.
 func stripExplain(sql string) (mode string, inner string) {
-	trimmed := strings.TrimSpace(sql)
-	upper := strings.ToUpper(trimmed)
-	if !strings.HasPrefix(upper, "EXPLAIN") {
+	trimmed := skipLeadingTrivia(sql)
+	if len(trimmed) < len("EXPLAIN") || !strings.EqualFold(trimmed[:len("EXPLAIN")], "EXPLAIN") {
 		return "", sql
 	}
 	rest := trimmed[len("EXPLAIN"):]
-	if rest == "" || (rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != '\r') {
+	if rest == "" || (!isSQLSpace(rest[0]) && !startsSQLComment(rest)) {
 		return "", sql
 	}
-	rest = strings.TrimSpace(rest)
-	upperRest := strings.ToUpper(rest)
-	if strings.HasPrefix(upperRest, "ANALYZE") {
+	rest = skipLeadingTrivia(rest)
+	if rest == "" {
+		return "", sql
+	}
+	if len(rest) >= len("ANALYZE") && (strings.EqualFold(rest[:len("ANALYZE")], "ANALYZE") || strings.EqualFold(rest[:len("ANALYSE")], "ANALYSE")) {
 		after := rest[len("ANALYZE"):]
-		if after != "" && (after[0] == ' ' || after[0] == '\t' || after[0] == '\n' || after[0] == '\r') {
-			return "analyze", strings.TrimSpace(after)
+		if after != "" && (isSQLSpace(after[0]) || startsSQLComment(after)) {
+			if innerSQL := strings.TrimSpace(skipLeadingTrivia(after)); innerSQL != "" {
+				return "analyze", innerSQL
+			}
+			return "", sql
 		}
 	}
-	return "estimate", rest
+	return "estimate", strings.TrimSpace(rest)
 }
 
 func quoteIdent(name string) string {

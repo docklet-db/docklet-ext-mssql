@@ -354,7 +354,7 @@ func resultType(c *sql.ColumnType) string {
 		}
 	case "NVARCHAR", "NCHAR", "VARCHAR", "CHAR", "VARBINARY", "BINARY":
 		if l, ok := c.Length(); ok {
-			if l < 0 || l >= 1<<30 {
+			if l < 0 || l > 8000 {
 				return name + "(MAX)"
 			}
 			if l > 0 {
@@ -442,8 +442,9 @@ func cellWithMeta(v any, meta columnMeta) Value {
 	case []byte:
 		if meta.isUUID && len(x) == 16 {
 			var uid mssql.UniqueIdentifier
-			copy(uid[:], x)
-			return Value{Type: "text", Value: uid.String()}
+			if err := uid.Scan(x); err == nil {
+				return Value{Type: "text", Value: uid.String()}
+			}
 		}
 		if meta.isDecimal {
 			return Value{Type: "text", Value: string(x)}

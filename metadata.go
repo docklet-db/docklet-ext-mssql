@@ -28,15 +28,21 @@ func parseInt64Ptr(s sql.NullString) *int64 {
 	return &n
 }
 
-func details(s *session, schema, table string) (TableDetails, error) {
-	out := TableDetails{
-		Indexes:      []IndexInfo{},
-		Constraints:  []ConstraintInfo{},
-		ReferencedBy: []ReferencingKey{},
-		Triggers:     []TriggerInfo{},
-	}
+func quoteTSQLString(s string) string {
+	return "N'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
 
-	// Verify object exists and get basic properties + view definition.
+type tableObjectMeta struct {
+	objID     string
+	objType   string
+	created   *string
+	lastDDL   *string
+	comment   *string
+	viewQuery *string
+}
+
+func loadTableObjectMeta(s *session, schema, table string) (tableObjectMeta, error) {
+	var meta tableObjectMeta
 	objRows, err := s.text(`
 		SELECT CAST(o.object_id AS VARCHAR(30)),
 		       RTRIM(o.type),
@@ -51,33 +57,21 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		WHERE sc.name = @p1 AND o.name = @p2 AND o.type IN ('U', 'V')`,
 		sql.Named("p1", schema), sql.Named("p2", table))
 	if err != nil {
-		return out, err
+		return meta, err
 	}
 	if len(objRows) == 0 {
-		return out, &DatabaseError{Code: "query", Message: fmt.Sprintf("table or view %s.%s not found", schema, table)}
+		return meta, &DatabaseError{Code: "query", Message: fmt.Sprintf("table or view %s.%s not found", schema, table)}
 	}
-	objID := objRows[0][0].String
-	objType := objRows[0][1].String
-	out.Stats.Created = nullStrPtr(objRows[0][2])
-	out.Stats.LastDDL = nullStrPtr(objRows[0][3])
-	out.Comment = nullStrPtr(objRows[0][4])
-	out.ViewQuery = nullStrPtr(objRows[0][5])
+	meta.objID = objRows[0][0].String
+	meta.objType = objRows[0][1].String
+	meta.created = nullStrPtr(objRows[0][2])
+	meta.lastDDL = nullStrPtr(objRows[0][3])
+	meta.comment = nullStrPtr(objRows[0][4])
+	meta.viewQuery = nullStrPtr(objRows[0][5])
+	return meta, nil
+}
 
-	if objType == "V" {
-		return out, nil
-	}
-
-	// Table row count & storage size (gracefully skipped if lacking VIEW DATABASE STATE).
-	if statRows, serr := s.text(`
-		SELECT CAST(SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END) AS VARCHAR(30)),
-		       CAST(SUM(used_page_count) * 8192 AS VARCHAR(30))
-		FROM sys.dm_db_partition_stats
-		WHERE object_id = CAST(@p1 AS INT)`, sql.Named("p1", objID)); serr == nil && len(statRows) > 0 {
-		out.Stats.NumRows = parseInt64Ptr(statRows[0][0])
-		out.Stats.SizeBytes = parseInt64Ptr(statRows[0][1])
-	}
-
-	// Indexes & index columns.
+func tableIndexes(s *session, objID string) ([]IndexInfo, error) {
 	idxRows, err := s.text(`
 		SELECT i.name,
 		       CASE WHEN i.is_unique = 1 THEN '1' ELSE '0' END,
@@ -93,16 +87,17 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		WHERE i.object_id = CAST(@p1 AS INT) AND i.index_id > 0 AND i.name IS NOT NULL
 		ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal`, sql.Named("p1", objID))
 	if err != nil {
-		return out, err
+		return nil, err
 	}
+	indexes := []IndexInfo{}
 	idxPos := map[string]int{}
 	for _, r := range idxRows {
 		name := r[0].String
 		pos, ok := idxPos[name]
 		if !ok {
-			pos = len(out.Indexes)
+			pos = len(indexes)
 			idxPos[name] = pos
-			out.Indexes = append(out.Indexes, IndexInfo{
+			indexes = append(indexes, IndexInfo{
 				Name:       name,
 				Columns:    []IndexColumn{},
 				Unique:     r[1].String == "1",
@@ -111,11 +106,16 @@ func details(s *session, schema, table string) (TableDetails, error) {
 				Constraint: nullStrPtr(r[4]),
 			})
 		}
-		out.Indexes[pos].Columns = append(out.Indexes[pos].Columns, IndexColumn{
+		indexes[pos].Columns = append(indexes[pos].Columns, IndexColumn{
 			Name:       r[5].String,
 			Descending: r[6].String == "1",
 		})
 	}
+	return indexes, nil
+}
+
+func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
+	constraints := []ConstraintInfo{}
 
 	// Primary key & unique constraints.
 	kcRows, err := s.text(`
@@ -129,7 +129,7 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		WHERE kc.parent_object_id = CAST(@p1 AS INT)
 		ORDER BY CASE WHEN kc.type = 'PK' THEN 0 ELSE 1 END, kc.name, ic.key_ordinal`, sql.Named("p1", objID))
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 	kcPos := map[string]int{}
 	for _, r := range kcRows {
@@ -140,9 +140,9 @@ func details(s *session, schema, table string) (TableDetails, error) {
 			if strings.TrimSpace(r[1].String) == "PK" {
 				kind = "primaryKey"
 			}
-			pos = len(out.Constraints)
+			pos = len(constraints)
 			kcPos[name] = pos
-			out.Constraints = append(out.Constraints, ConstraintInfo{
+			constraints = append(constraints, ConstraintInfo{
 				Name:          name,
 				Kind:          kind,
 				Columns:       []string{},
@@ -151,7 +151,7 @@ func details(s *session, schema, table string) (TableDetails, error) {
 				GeneratedName: r[2].String == "1",
 			})
 		}
-		out.Constraints[pos].Columns = append(out.Constraints[pos].Columns, r[3].String)
+		constraints[pos].Columns = append(constraints[pos].Columns, r[3].String)
 	}
 
 	// Check constraints.
@@ -165,11 +165,11 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		WHERE cc.parent_object_id = CAST(@p1 AS INT)
 		ORDER BY cc.name`, sql.Named("p1", objID))
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 	for _, r := range chkRows {
 		cond := trimDefaultParens(r[1].String)
-		out.Constraints = append(out.Constraints, ConstraintInfo{
+		constraints = append(constraints, ConstraintInfo{
 			Name:          r[0].String,
 			Kind:          "check",
 			Columns:       []string{},
@@ -200,16 +200,16 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		WHERE fk.parent_object_id = CAST(@p1 AS INT)
 		ORDER BY fk.name, fkc.constraint_column_id`, sql.Named("p1", objID))
 	if err != nil {
-		return out, err
+		return nil, err
 	}
 	fkPos := map[string]int{}
 	for _, r := range fkRows {
 		name := r[0].String
 		pos, ok := fkPos[name]
 		if !ok {
-			pos = len(out.Constraints)
+			pos = len(constraints)
 			fkPos[name] = pos
-			out.Constraints = append(out.Constraints, ConstraintInfo{
+			constraints = append(constraints, ConstraintInfo{
 				Name:          name,
 				Kind:          "foreignKey",
 				Columns:       []string{},
@@ -224,8 +224,50 @@ func details(s *session, schema, table string) (TableDetails, error) {
 				},
 			})
 		}
-		out.Constraints[pos].Columns = append(out.Constraints[pos].Columns, r[7].String)
-		out.Constraints[pos].References.Columns = append(out.Constraints[pos].References.Columns, r[8].String)
+		constraints[pos].Columns = append(constraints[pos].Columns, r[7].String)
+		constraints[pos].References.Columns = append(constraints[pos].References.Columns, r[8].String)
+	}
+
+	return constraints, nil
+}
+
+func details(s *session, schema, table string) (TableDetails, error) {
+	out := TableDetails{
+		Indexes:      []IndexInfo{},
+		Constraints:  []ConstraintInfo{},
+		ReferencedBy: []ReferencingKey{},
+		Triggers:     []TriggerInfo{},
+	}
+
+	meta, err := loadTableObjectMeta(s, schema, table)
+	if err != nil {
+		return out, err
+	}
+	objID := meta.objID
+	out.Stats.Created = meta.created
+	out.Stats.LastDDL = meta.lastDDL
+	out.Comment = meta.comment
+	out.ViewQuery = meta.viewQuery
+
+	if meta.objType == "V" {
+		return out, nil
+	}
+
+	// Table row count & storage size (gracefully skipped if lacking VIEW DATABASE STATE).
+	if statRows, serr := s.text(`
+		SELECT CAST(SUM(CASE WHEN index_id IN (0, 1) THEN row_count ELSE 0 END) AS VARCHAR(30)),
+		       CAST(SUM(used_page_count) * 8192 AS VARCHAR(30))
+		FROM sys.dm_db_partition_stats
+		WHERE object_id = CAST(@p1 AS INT)`, sql.Named("p1", objID)); serr == nil && len(statRows) > 0 {
+		out.Stats.NumRows = parseInt64Ptr(statRows[0][0])
+		out.Stats.SizeBytes = parseInt64Ptr(statRows[0][1])
+	}
+
+	if out.Indexes, err = tableIndexes(s, objID); err != nil {
+		return out, err
+	}
+	if out.Constraints, err = tableConstraints(s, objID); err != nil {
+		return out, err
 	}
 
 	// Incoming foreign keys (other tables referencing this table).
@@ -308,6 +350,14 @@ func details(s *session, schema, table string) (TableDetails, error) {
 }
 
 func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDDL string, err error) {
+	meta, err := loadTableObjectMeta(s, schema, table)
+	if err != nil {
+		return "", "", err
+	}
+	if meta.objType != "U" {
+		return "", "", &DatabaseError{Code: "query", Message: fmt.Sprintf("table %s.%s not found", schema, table)}
+	}
+
 	colRows, err := s.on().QueryContext(context.Background(), `
 		SELECT c.name,
 		       t.name,
@@ -316,14 +366,15 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		       CAST(c.scale AS BIGINT),
 		       CASE WHEN c.is_nullable = 1 THEN 1 ELSE 0 END,
 		       CASE WHEN c.is_identity = 1 THEN 1 ELSE 0 END,
+		       CAST(ic.seed_value AS NVARCHAR(64)),
+		       CAST(ic.increment_value AS NVARCHAR(64)),
 		       dc.definition
-		FROM sys.tables tb
-		JOIN sys.schemas sc ON sc.schema_id = tb.schema_id
-		JOIN sys.columns c ON c.object_id = tb.object_id
+		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
+		LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
-		WHERE sc.name = @p1 AND tb.name = @p2
-		ORDER BY c.column_id`, sql.Named("p1", schema), sql.Named("p2", table))
+		WHERE c.object_id = CAST(@p1 AS INT)
+		ORDER BY c.column_id`, sql.Named("p1", meta.objID))
 	if err != nil {
 		return "", "", queryError(err, "")
 	}
@@ -335,9 +386,9 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 			name, typeName           string
 			maxLen, precision, scale int64
 			nullable, identity       int64
-			defVal                   sql.NullString
+			seedVal, incVal, defVal  sql.NullString
 		)
-		if err := colRows.Scan(&name, &typeName, &maxLen, &precision, &scale, &nullable, &identity, &defVal); err != nil {
+		if err := colRows.Scan(&name, &typeName, &maxLen, &precision, &scale, &nullable, &identity, &seedVal, &incVal, &defVal); err != nil {
 			return "", "", queryError(err, "")
 		}
 		var b strings.Builder
@@ -346,7 +397,13 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		b.WriteByte(' ')
 		b.WriteString(formatColumnType(typeName, maxLen, precision, scale))
 		if identity == 1 {
-			b.WriteString(" IDENTITY(1,1)")
+			seed := strings.TrimSpace(seedVal.String)
+			inc := strings.TrimSpace(incVal.String)
+			if seedVal.Valid && incVal.Valid && seed != "" && inc != "" {
+				fmt.Fprintf(&b, " IDENTITY(%s,%s)", seed, inc)
+			} else {
+				b.WriteString(" IDENTITY(1,1)")
+			}
 		}
 		if defVal.Valid {
 			if def := trimDefaultParens(defVal.String); def != "" {
@@ -368,13 +425,17 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		return "", "", &DatabaseError{Code: "query", Message: fmt.Sprintf("table %s.%s not found", schema, table)}
 	}
 
-	det, err := details(s, schema, table)
+	constraints, err := tableConstraints(s, meta.objID)
+	if err != nil {
+		return "", "", err
+	}
+	indexes, err := tableIndexes(s, meta.objID)
 	if err != nil {
 		return "", "", err
 	}
 
 	var fkStmts []string
-	for _, c := range det.Constraints {
+	for _, c := range constraints {
 		switch c.Kind {
 		case "primaryKey":
 			cols := make([]string, len(c.Columns))
@@ -418,7 +479,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 	var ddl strings.Builder
 	fmt.Fprintf(&ddl, "CREATE TABLE %s.%s (\n%s\n);", quoteIdent(schema), quoteIdent(table), strings.Join(lines, ",\n"))
 
-	for _, idx := range det.Indexes {
+	for _, idx := range indexes {
 		if idx.Constraint != nil {
 			continue
 		}
@@ -437,7 +498,92 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 			unique, quoteIdent(idx.Name), quoteIdent(schema), quoteIdent(table), strings.Join(cols, ", "))
 	}
 
+	if meta.comment != nil {
+		fmt.Fprintf(&ddl, "\n\nEXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = %s, @level0type = N'SCHEMA', @level0name = %s, @level1type = N'TABLE', @level1name = %s;",
+			quoteTSQLString(*meta.comment), quoteTSQLString(schema), quoteTSQLString(table))
+	}
+
 	return ddl.String(), strings.Join(fkStmts, "\n"), nil
+}
+
+func formatSequenceDDL(schema, name, dataType, startVal, increment, minVal, maxVal string, cycling, cached bool, cacheSize string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "CREATE SEQUENCE %s.%s", quoteIdent(schema), quoteIdent(name))
+	if dataType != "" {
+		fmt.Fprintf(&b, "\n  AS %s", dataType)
+	}
+	if startVal != "" {
+		fmt.Fprintf(&b, "\n  START WITH %s", startVal)
+	}
+	if increment != "" {
+		fmt.Fprintf(&b, "\n  INCREMENT BY %s", increment)
+	}
+	if minVal != "" {
+		fmt.Fprintf(&b, "\n  MINVALUE %s", minVal)
+	}
+	if maxVal != "" {
+		fmt.Fprintf(&b, "\n  MAXVALUE %s", maxVal)
+	}
+	if cycling {
+		b.WriteString("\n  CYCLE")
+	} else {
+		b.WriteString("\n  NO CYCLE")
+	}
+	if cached {
+		if cacheSize != "" {
+			fmt.Fprintf(&b, "\n  CACHE %s", cacheSize)
+		} else {
+			b.WriteString("\n  CACHE")
+		}
+	} else {
+		b.WriteString("\n  NO CACHE")
+	}
+	b.WriteByte(';')
+	return b.String()
+}
+
+func synthesizeSequenceDDL(s *session, schema, name string) (string, error) {
+	rows, err := s.text(`
+		SELECT t.name,
+		       CAST(seq.precision AS VARCHAR(30)),
+		       CAST(seq.scale AS VARCHAR(30)),
+		       CAST(seq.start_value AS NVARCHAR(64)),
+		       CAST(seq.increment AS NVARCHAR(64)),
+		       CAST(seq.minimum_value AS NVARCHAR(64)),
+		       CAST(seq.maximum_value AS NVARCHAR(64)),
+		       CASE WHEN seq.is_cycling = 1 THEN '1' ELSE '0' END,
+		       CASE WHEN seq.is_cached = 1 THEN '1' ELSE '0' END,
+		       CAST(seq.cache_size AS VARCHAR(30))
+		FROM sys.sequences seq
+		JOIN sys.schemas sc ON sc.schema_id = seq.schema_id
+		JOIN sys.types t ON t.user_type_id = seq.user_type_id
+		WHERE sc.name = @p1 AND seq.name = @p2`,
+		sql.Named("p1", schema), sql.Named("p2", name))
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", &DatabaseError{Code: "query", Message: fmt.Sprintf("sequence %s.%s not found", schema, name)}
+	}
+	r := rows[0]
+	var prec, scale int64
+	if p := parseInt64Ptr(r[1]); p != nil {
+		prec = *p
+	}
+	if sc := parseInt64Ptr(r[2]); sc != nil {
+		scale = *sc
+	}
+	return formatSequenceDDL(
+		schema, name,
+		formatColumnType(r[0].String, 0, prec, scale),
+		strings.TrimSpace(r[3].String),
+		strings.TrimSpace(r[4].String),
+		strings.TrimSpace(r[5].String),
+		strings.TrimSpace(r[6].String),
+		r[7].String == "1",
+		r[8].String == "1",
+		strings.TrimSpace(r[9].String),
+	), nil
 }
 
 func objectDDL(s *session, schema, name string) (string, error) {
@@ -452,7 +598,8 @@ func objectDDL(s *session, schema, name string) (string, error) {
 	if len(rows) == 0 {
 		return "", &DatabaseError{Code: "query", Message: fmt.Sprintf("object %s.%s not found", schema, name)}
 	}
-	if rows[0][0].String == "U" {
+	objType := rows[0][0].String
+	if objType == "U" {
 		ddl, fks, err := synthesizeTableDDL(s, schema, name)
 		if err != nil {
 			return "", err
@@ -463,10 +610,13 @@ func objectDDL(s *session, schema, name string) (string, error) {
 		return ddl, nil
 	}
 	def := strings.TrimSpace(rows[0][1].String)
-	if def == "" {
-		return "", &DatabaseError{Code: "query", Message: fmt.Sprintf("DDL for %s.%s is unavailable", schema, name)}
+	if def != "" {
+		return def, nil
 	}
-	return def, nil
+	if objType == "SO" {
+		return synthesizeSequenceDDL(s, schema, name)
+	}
+	return "", &DatabaseError{Code: "query", Message: fmt.Sprintf("DDL for %s.%s is unavailable", schema, name)}
 }
 
 func listObjects(s *session, schema string) ([]SchemaObject, error) {
@@ -479,12 +629,13 @@ func listObjects(s *session, schema string) ([]SchemaObject, error) {
 		         WHEN 'IF' THEN 'FUNCTION'
 		         WHEN 'TF' THEN 'FUNCTION'
 		         WHEN 'TR' THEN 'TRIGGER'
+		         WHEN 'SO' THEN 'SEQUENCE'
 		         ELSE RTRIM(o.type)
 		       END AS kind,
 		       o.name
 		FROM sys.objects o
 		JOIN sys.schemas sc ON sc.schema_id = o.schema_id
-		WHERE sc.name = @p1 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR') AND o.is_ms_shipped = 0
+		WHERE sc.name = @p1 AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'TR', 'SO') AND o.is_ms_shipped = 0
 		ORDER BY kind, o.name`, sql.Named("p1", schema))
 	if err != nil {
 		return nil, err

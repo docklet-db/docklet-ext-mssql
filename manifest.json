@@ -3,7 +3,7 @@
   "kind": "mssql",
   "name": "SQL Server",
   "description": "Microsoft SQL Server 2012 至 2022 与 Azure SQL（纯 Go 实现，无需 ODBC / FreeTDS）",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "apiVersion": "0.1.5",
   "executable": "docklet-driver-mssql",
   "settings": []

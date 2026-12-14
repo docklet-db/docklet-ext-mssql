@@ -329,7 +329,7 @@ func (d *MssqlDriver) ListSchemas(id string) ([]SchemaInfo, error) {
 			     )
 			     AND EXISTS (
 			       SELECT 1 FROM sys.objects o
-			       WHERE o.schema_id = s.schema_id AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0
+			       WHERE o.schema_id = s.schema_id AND o.type IN ('U', 'V', 'P', 'FN', 'IF', 'TF', 'SO') AND o.is_ms_shipped = 0
 			     )
 			   )
 			ORDER BY CASE WHEN s.name = SCHEMA_NAME() THEN 0 WHEN s.name = 'dbo' THEN 1 ELSE 2 END, s.name`)
@@ -538,6 +538,104 @@ func scanRows(rows *sql.Rows, request QueryRequest, result *QueryResult) error {
 	return rows.Err()
 }
 
+func isStatisticsProfileColumns(cols []QueryColumn) bool {
+	var hasStmtText, hasPhysicalOp bool
+	for _, c := range cols {
+		if strings.EqualFold(c.Name, "StmtText") {
+			hasStmtText = true
+		} else if strings.EqualFold(c.Name, "PhysicalOp") {
+			hasPhysicalOp = true
+		}
+	}
+	return hasStmtText && hasPhysicalOp
+}
+
+// scanShowplanRows scans SET SHOWPLAN_TEXT ON output. SQL Server emits RS1 (echoed SQL)
+// and RS2 (actual `|--...` plan tree); scanning RS1 first preserves it as a fallback when
+// only one result set is returned while draining RS1 so go-mssqldb discovers RS2.
+func scanShowplanRows(rows *sql.Rows, request QueryRequest, result *QueryResult) error {
+	if err := scanRows(rows, request, result); err != nil {
+		return err
+	}
+	if result.Truncated {
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	if rows.NextResultSet() {
+		result.Columns = []QueryColumn{}
+		result.Rows = [][]Value{}
+		result.Truncated = false
+		if err := scanRows(rows, request, result); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// scanStatisticsProfileRows scans SET STATISTICS PROFILE ON output, iterating across all
+// result sets to select the plan result set (containing both StmtText and PhysicalOp) and
+// falling back to the last non-empty result set if none matches.
+func scanStatisticsProfileRows(rows *sql.Rows, request QueryRequest, result *QueryResult) error {
+	var (
+		matched      *QueryResult
+		lastNonEmpty *QueryResult
+		first        *QueryResult
+	)
+	for {
+		cur := QueryResult{
+			QueryID: result.QueryID,
+			Columns: []QueryColumn{},
+			Rows:    [][]Value{},
+		}
+		if err := scanRows(rows, request, &cur); err != nil {
+			return err
+		}
+		if cur.Truncated {
+			// Drain remaining rows so go-mssqldb advances past the current result set
+			// and populates metadata for the next result set.
+			for rows.Next() {
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+		}
+		if first == nil {
+			cp := cur
+			first = &cp
+		}
+		if len(cur.Rows) > 0 {
+			cp := cur
+			lastNonEmpty = &cp
+		}
+		if isStatisticsProfileColumns(cur.Columns) {
+			cp := cur
+			matched = &cp
+		}
+		if !rows.NextResultSet() {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	chosen := matched
+	if chosen == nil {
+		chosen = lastNonEmpty
+	}
+	if chosen == nil {
+		chosen = first
+	}
+	if chosen != nil {
+		result.Columns = chosen.Columns
+		result.Rows = chosen.Rows
+		result.Truncated = chosen.Truncated
+	}
+	return nil
+}
+
 func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResult, error) {
 	started := time.Now()
 	stmt := strings.TrimSpace(request.SQL)
@@ -568,7 +666,7 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 				return fail(err)
 			}
 			defer rows.Close()
-			if err := scanRows(rows, request, &result); err != nil {
+			if err := scanShowplanRows(rows, request, &result); err != nil {
 				return fail(err)
 			}
 			return finish()
@@ -582,15 +680,8 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 			return fail(err)
 		}
 		defer rows.Close()
-		// STATISTICS PROFILE emits the query's result set first, then the plan rows in the next result set.
-		if rows.NextResultSet() {
-			if err := scanRows(rows, request, &result); err != nil {
-				return fail(err)
-			}
-		} else {
-			if err := scanRows(rows, request, &result); err != nil {
-				return fail(err)
-			}
+		if err := scanStatisticsProfileRows(rows, request, &result); err != nil {
+			return fail(err)
 		}
 		return finish()
 	}

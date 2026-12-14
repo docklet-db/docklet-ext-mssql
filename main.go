@@ -8,7 +8,7 @@ import (
 )
 
 // DriverVersion must match manifest.json's version (verified by tests).
-const DriverVersion = "0.1.0"
+const DriverVersion = "0.1.1"
 
 func main() {
 	if err := Serve(NewMssqlDriver(), DriverVersion, os.Stdin, os.Stdout); err != nil {
