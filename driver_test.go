@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
+	"net"
 	"os"
 	"reflect"
 	"strings"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
 )
 
 func TestManifestMatchesConstants(t *testing.T) {
@@ -42,8 +46,14 @@ func TestManifestMatchesConstants(t *testing.T) {
 	if m.Version != DriverVersion {
 		t.Fatalf("manifest version %q != DriverVersion %q", m.Version, DriverVersion)
 	}
+	if DriverVersion != "0.1.2" {
+		t.Fatalf("DriverVersion = %q, want 0.1.2", DriverVersion)
+	}
 	if m.APIVersion != APIVersion {
 		t.Fatalf("manifest apiVersion %q != APIVersion %q", m.APIVersion, APIVersion)
+	}
+	if APIVersion != "0.1.6" {
+		t.Fatalf("APIVersion = %q, want 0.1.6", APIVersion)
 	}
 	if m.Executable != "docklet-driver-mssql" {
 		t.Fatalf("unexpected executable %q", m.Executable)
@@ -63,8 +73,45 @@ func TestConnectURLValidationAndFormatting(t *testing.T) {
 	if !strings.Contains(u, "database=app") || !strings.Contains(u, "encrypt=true") || !strings.Contains(u, "TrustServerCertificate=true") {
 		t.Fatalf("missing expected query params in %s", u)
 	}
+	if strings.Contains(u, "connection+timeout") || strings.Contains(u, "connection%20timeout") {
+		t.Fatalf("must not set connection timeout (kills long queries): %s", u)
+	}
+	if !strings.Contains(u, "dial+timeout=20") {
+		t.Fatalf("missing dial timeout=20 in %s", u)
+	}
+	parsedPrefer, err := msdsn.Parse(u)
+	if err != nil {
+		t.Fatalf("msdsn.Parse prefer failed: %v", err)
+	}
+	if parsedPrefer.ConnTimeout != 0 {
+		t.Fatalf("expected ConnTimeout == 0 (no per-Read/Write socket deadline), got %v", parsedPrefer.ConnTimeout)
+	}
+	if parsedPrefer.DialTimeout != 20*time.Second {
+		t.Fatalf("expected DialTimeout == 20s, got %v", parsedPrefer.DialTimeout)
+	}
+	if parsedPrefer.Encryption != msdsn.EncryptionRequired {
+		t.Fatalf("expected EncryptionRequired for prefer, got %v", parsedPrefer.Encryption)
+	}
 
-	// Named instance host\SQLEXPRESS
+	// Omitted sslMode ("") must map to encrypt=disable (matching ConnectionDialog.tsx)
+	omittedSSL := base
+	omittedSSL.SSLMode = ""
+	uOmitted, err := connectURL(omittedSSL, &pw)
+	if err != nil {
+		t.Fatalf("omitted sslMode failed: %v", err)
+	}
+	if !strings.Contains(uOmitted, "encrypt=disable") {
+		t.Fatalf("omitted sslMode should set encrypt=disable, got %s", uOmitted)
+	}
+	parsedOmitted, err := msdsn.Parse(uOmitted)
+	if err != nil {
+		t.Fatalf("msdsn.Parse omitted sslMode failed: %v", err)
+	}
+	if parsedOmitted.Encryption != msdsn.EncryptionDisabled {
+		t.Fatalf("expected EncryptionDisabled for omitted sslMode, got %v", parsedOmitted.Encryption)
+	}
+
+	// Named instance host\SQLEXPRESS with explicit custom port
 	named := base
 	named.Host = `sqlsrv\SQLEXPRESS`
 	named.SSLMode = "disable"
@@ -75,6 +122,44 @@ func TestConnectURLValidationAndFormatting(t *testing.T) {
 	if !strings.Contains(u2, "@sqlsrv:1433/SQLEXPRESS?") || !strings.Contains(u2, "encrypt=disable") {
 		t.Fatalf("unexpected named instance url: %s", u2)
 	}
+	parsedNamedPort, err := msdsn.Parse(u2)
+	if err != nil {
+		t.Fatalf("msdsn.Parse named+port failed: %v", err)
+	}
+	if parsedNamedPort.Host != "sqlsrv" || parsedNamedPort.Instance != "SQLEXPRESS" || parsedNamedPort.Port != 1433 {
+		t.Fatalf("unexpected parsed named+port: host=%q inst=%q port=%d", parsedNamedPort.Host, parsedNamedPort.Instance, parsedNamedPort.Port)
+	}
+
+	// Named instance with Port == 0 must omit port from u.Host so go-mssqldb invokes SQL Server Browser (UDP 1434)
+	namedBrowser := base
+	namedBrowser.Host = `sqlsrv\SQLEXPRESS`
+	namedBrowser.Port = 0
+	namedBrowser.SSLMode = ""
+	uBrowser, err := connectURL(namedBrowser, &pw)
+	if err != nil {
+		t.Fatalf("named instance with port 0 failed: %v", err)
+	}
+	if !strings.Contains(uBrowser, "@sqlsrv/SQLEXPRESS?") {
+		t.Fatalf("expected port omitted for browser-resolved named instance, got %s", uBrowser)
+	}
+	parsedBrowser, err := msdsn.Parse(uBrowser)
+	if err != nil {
+		t.Fatalf("msdsn.Parse named browser failed: %v", err)
+	}
+	if parsedBrowser.Host != "sqlsrv" || parsedBrowser.Instance != "SQLEXPRESS" || parsedBrowser.Port != 0 {
+		t.Fatalf("expected Port=0 and Instance=SQLEXPRESS for Browser lookup, got host=%q inst=%q port=%d", parsedBrowser.Host, parsedBrowser.Instance, parsedBrowser.Port)
+	}
+
+	// IPv6 named instance with Port == 0
+	namedV6 := namedBrowser
+	namedV6.Host = `::1\SQLEXPRESS`
+	uV6, err := connectURL(namedV6, &pw)
+	if err != nil {
+		t.Fatalf("IPv6 named instance with port 0 failed: %v", err)
+	}
+	if !strings.Contains(uV6, "@[::1]/SQLEXPRESS?") {
+		t.Fatalf("expected bracketed IPv6 host without port, got %s", uV6)
+	}
 
 	// Invalid configs
 	cases := []struct {
@@ -84,7 +169,12 @@ func TestConnectURLValidationAndFormatting(t *testing.T) {
 	}{
 		{"wrong kind", ConnectionConfig{Kind: "oracle", Host: "h", Port: 1433, User: "sa"}, &pw},
 		{"empty host", ConnectionConfig{Kind: "mssql", Host: " ", Port: 1433, User: "sa"}, &pw},
-		{"bad port", ConnectionConfig{Kind: "mssql", Host: "h", Port: 0, User: "sa"}, &pw},
+		{"empty host before backslash", ConnectionConfig{Kind: "mssql", Host: `\SQLEXPRESS`, Port: 1433, User: "sa"}, &pw},
+		{"whitespace host before backslash", ConnectionConfig{Kind: "mssql", Host: `  \ SQLEXPRESS`, Port: 0, User: "sa"}, &pw},
+		{"bad port without instance", ConnectionConfig{Kind: "mssql", Host: "h", Port: 0, User: "sa"}, &pw},
+		{"negative port with instance", ConnectionConfig{Kind: "mssql", Host: `h\INST`, Port: -1, User: "sa"}, &pw},
+		{"overflow port with instance", ConnectionConfig{Kind: "mssql", Host: `h\INST`, Port: 65536, User: "sa"}, &pw},
+		{"trailing backslash empty instance port 0", ConnectionConfig{Kind: "mssql", Host: `h\`, Port: 0, User: "sa"}, &pw},
 		{"empty user", ConnectionConfig{Kind: "mssql", Host: "h", Port: 1433, User: ""}, &pw},
 		{"nil password", base, nil},
 		{"bad sslMode", ConnectionConfig{Kind: "mssql", Host: "h", Port: 1433, User: "sa", SSLMode: "bogus"}, &pw},
@@ -93,6 +183,180 @@ func TestConnectURLValidationAndFormatting(t *testing.T) {
 		if _, err := connectURL(tc.cfg, tc.pw); err == nil {
 			t.Errorf("case %q: expected error, got nil", tc.name)
 		}
+	}
+}
+
+func TestOpenSessionTLSFallbackPolicy(t *testing.T) {
+	pw := "SuperSecret!42"
+	base := ConnectionConfig{Kind: "mssql", Host: "db.local", Port: 1433, Database: "app", User: "sa"}
+
+	t.Run("omitted, disable, and require sslMode never fall back", func(t *testing.T) {
+		for _, mode := range []string{"", "disable", "require"} {
+			cfg := base
+			cfg.SSLMode = mode
+			calls := 0
+			_, err := openSessionWith(cfg, &pw, func(c ConnectionConfig, _ *string) (*session, error) {
+				calls++
+				return nil, errors.New("server does not support encryption")
+			})
+			if err == nil {
+				t.Fatalf("sslMode=%q: expected error", mode)
+			}
+			if calls != 1 {
+				t.Fatalf("sslMode=%q: expected 1 dial attempt (no fallback), got %d", mode, calls)
+			}
+		}
+	})
+
+	t.Run("prefer never falls back on SQL Server errors or dial/timeout errors", func(t *testing.T) {
+		noFallbackErrs := []struct {
+			name     string
+			err      error
+			wantCode string
+		}{
+			{
+				name: "4060 database not found",
+				err: mssql.Error{
+					Number:  18456,
+					Message: "Login failed for user 'sa'.",
+					All: []mssql.Error{
+						{Number: 4060, Message: `Cannot open database "missing" requested by the login.`},
+						{Number: 18456, Message: "Login failed for user 'sa'."},
+					},
+				},
+				wantCode: "connectionFailed",
+			},
+			{name: "18456 pure auth error", err: mssql.Error{Number: 18456, Message: "Login failed for user 'sa'."}, wantCode: "authenticationFailed"},
+			{name: "18470 account disabled", err: mssql.Error{Number: 18470, Message: "Account is disabled."}, wantCode: "connectionFailed"},
+			{name: "18487 password expired", err: mssql.Error{Number: 18487, Message: "Password has expired."}, wantCode: "connectionFailed"},
+			{name: "40615 firewall blocked", err: mssql.Error{Number: 40615, Message: "Client IP not allowed."}, wantCode: "connectionFailed"},
+			{name: "TCP dial refused", err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, wantCode: "connectionFailed"},
+			{name: "DNS lookup failure", err: &net.DNSError{Err: "no such host", Name: "db.local"}, wantCode: "connectionFailed"},
+			{name: "connect timeout", err: context.DeadlineExceeded, wantCode: "connectionFailed"},
+		}
+		for _, tc := range noFallbackErrs {
+			cfg := base
+			cfg.SSLMode = "prefer"
+			calls := 0
+			_, err := openSessionWith(cfg, &pw, func(c ConnectionConfig, _ *string) (*session, error) {
+				calls++
+				return nil, tc.err
+			})
+			if calls != 1 {
+				t.Errorf("%s: expected 1 dial attempt (no fallback), got %d", tc.name, calls)
+			}
+			de, ok := err.(*DatabaseError)
+			if !ok || de.Code != tc.wantCode {
+				t.Errorf("%s: got err=%v, want DatabaseError{Code:%q}", tc.name, err, tc.wantCode)
+			}
+		}
+	})
+
+	t.Run("prefer falls back to disable on TLS/transport errors", func(t *testing.T) {
+		tlsErrs := []error{
+			errors.New("server does not support encryption"),
+			errors.New("TLS Handshake failed: remote error: tls: protocol version not supported"),
+			io.ErrUnexpectedEOF,
+			tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+			&net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")},
+		}
+		for _, firstErr := range tlsErrs {
+			cfg := base
+			cfg.SSLMode = "prefer"
+			var modes []string
+			sentinel := &session{user: "sa"}
+			got, err := openSessionWith(cfg, &pw, func(c ConnectionConfig, _ *string) (*session, error) {
+				modes = append(modes, c.SSLMode)
+				if len(modes) == 1 {
+					return nil, firstErr
+				}
+				return sentinel, nil
+			})
+			if err != nil || got != sentinel {
+				t.Fatalf("firstErr=%v: expected fallback success, got s=%v err=%v", firstErr, got, err)
+			}
+			if len(modes) != 2 || modes[0] != "prefer" || modes[1] != "disable" {
+				t.Fatalf("firstErr=%v: unexpected dial modes %v", firstErr, modes)
+			}
+		}
+	})
+
+	t.Run("prefer fallback failure preserves both TLS and fallback context with secrets redacted", func(t *testing.T) {
+		cfg := base
+		cfg.SSLMode = "prefer"
+		_, err := openSessionWith(cfg, &pw, func(c ConnectionConfig, _ *string) (*session, error) {
+			if c.SSLMode == "prefer" {
+				return nil, errors.New("TLS Handshake failed for sqlserver://sa:" + pw + "@db.local:1433")
+			}
+			return nil, mssql.Error{Number: 4060, Message: `Cannot open database "app"`}
+		})
+		de, ok := err.(*DatabaseError)
+		if !ok || de.Code != "connectionFailed" {
+			t.Fatalf("expected connectionFailed, got %+v", err)
+		}
+		if strings.Contains(de.Message, pw) {
+			t.Fatalf("secret leaked in fallback error: %q", de.Message)
+		}
+		if !strings.Contains(de.Message, "TLS Handshake failed") || !strings.Contains(de.Message, "4060") {
+			t.Fatalf("expected both TLS and fallback errors in message, got %q", de.Message)
+		}
+
+		// When plaintext fallback hits pure 18456, surface authenticationFailed directly.
+		_, errAuth := openSessionWith(cfg, &pw, func(c ConnectionConfig, _ *string) (*session, error) {
+			if c.SSLMode == "prefer" {
+				return nil, errors.New("server does not support encryption")
+			}
+			return nil, mssql.Error{Number: 18456, Message: "Login failed for user 'sa'."}
+		})
+		if de, ok := errAuth.(*DatabaseError); !ok || de.Code != "authenticationFailed" {
+			t.Fatalf("expected authenticationFailed when fallback gets pure 18456, got %+v", errAuth)
+		}
+	})
+}
+
+func TestConnectErrorClassification(t *testing.T) {
+	// Pure 18456 (empty All, single-entry All, or wrapped) -> authenticationFailed
+	pureAuth := []error{
+		mssql.Error{Number: 18456, Message: "Login failed for user 'sa'."},
+		mssql.Error{Number: 18456, Message: "Login failed for user 'sa'.", All: []mssql.Error{{Number: 18456, Message: "Login failed for user 'sa'."}}},
+		fmt.Errorf("dial: %w", mssql.Error{Number: 18456, Message: "Login failed for user 'sa'."}),
+	}
+	for _, err := range pureAuth {
+		got := connectError(err)
+		if got.Code != "authenticationFailed" {
+			t.Errorf("connectError(%v) = %+v, want authenticationFailed", err, got)
+		}
+	}
+
+	// Non-credential SQL Server errors (standalone and paired with trailing 18456 in me.All) -> connectionFailed with full message
+	nonCredNums := []int32{4060, 40532, 40615, 18451, 18461, 18470, 18487, 18488, 18452, 916}
+	for _, num := range nonCredNums {
+		standalone := mssql.Error{Number: num, Message: fmt.Sprintf("detail for %d", num)}
+		if got := connectError(standalone); got.Code != "connectionFailed" || !strings.Contains(got.Message, fmt.Sprintf("detail for %d", num)) {
+			t.Errorf("standalone %d: got %+v, want connectionFailed with full message", num, got)
+		}
+
+		chained := mssql.Error{
+			Number:  18456,
+			Message: "Login failed for user 'sa'.",
+			All: []mssql.Error{
+				{Number: num, Message: fmt.Sprintf("primary cause %d", num)},
+				{Number: 18456, Message: "Login failed for user 'sa'."},
+			},
+		}
+		if got := connectError(chained); got.Code != "connectionFailed" || !strings.Contains(got.Message, fmt.Sprintf("primary cause %d", num)) {
+			t.Errorf("chained [%d, 18456]: got %+v, want connectionFailed preserving primary cause", num, got)
+		}
+	}
+
+	// Generic non-mssql error containing "login failed" must NOT be classified as authenticationFailed
+	generic := errors.New("proxy login failed for sqlserver://sa:TopSecret99@db.local:1433: 502 bad gateway")
+	gotGeneric := connectError(generic)
+	if gotGeneric.Code != "connectionFailed" {
+		t.Fatalf("generic 'login failed' error must map to connectionFailed, got %+v", gotGeneric)
+	}
+	if strings.Contains(gotGeneric.Message, "TopSecret99") || !strings.Contains(gotGeneric.Message, "***") {
+		t.Fatalf("expected secret redaction in %q", gotGeneric.Message)
 	}
 }
 
@@ -106,6 +370,20 @@ func TestStatementClassificationAndGuard(t *testing.T) {
 		"WITH cte AS (SELECT id FROM [dbo].[t]) SELECT * FROM cte",
 		"(SELECT 1)",
 		"EXPLAIN SELECT * FROM [dbo].[users]",
+		// Non-reserved column names must not trigger false-positive mutation blocks:
+		"SELECT id, enable, disable FROM dbo.flags",
+		"SELECT enable, disable, backup, set FROM dbo.flags WHERE enable = 1 AND disable = 0 AND backup = 0",
+		"SELECT f.enable, f.disable, f.backup, f.set FROM dbo.flags f",
+		"SELECT id AS backup, name AS set FROM dbo.jobs",
+		"SELECT id backup FROM dbo.jobs",
+		"SELECT id set FROM dbo.jobs",
+		"WITH cte AS (SELECT id, enable, disable, backup FROM dbo.flags) SELECT * FROM cte",
+		"EXPLAIN SELECT id, enable, disable FROM dbo.flags",
+		"EXPLAIN SELECT analyze FROM dbo.metrics",
+		// SQL Server 2012+ pagination OFFSET ... FETCH must remain Read:
+		"SELECT * FROM dbo.orders ORDER BY id OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY",
+		"SELECT * FROM dbo.orders ORDER BY id OFFSET 1 ROW FETCH FIRST 5 ROW ONLY",
+		"SELECT * FROM dbo.users FOR JSON PATH",
 	}
 	for _, sql := range reads {
 		if isMutation(sql) {
@@ -128,13 +406,50 @@ func TestStatementClassificationAndGuard(t *testing.T) {
 		"EXECUTE dbo.my_proc",
 		"BULK INSERT t FROM '/tmp/x'",
 		"SELECT * INTO backup_t FROM t",
+		"WITH cte AS (SELECT 1 AS a) SELECT * INTO dbo.pwned FROM cte",
+		"WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT * INTO dbo.pwned FROM b",
+		"WITH cte AS (SELECT 1 AS a) (SELECT * INTO dbo.pwned FROM cte)",
+		"EXPLAIN WITH cte AS (SELECT 1 AS a) SELECT * INTO dbo.pwned FROM cte",
+		"SELECT 1 FROM dbo.a SELECT * INTO dbo.pwned FROM dbo.b",
 		"SELECT 1; DROP TABLE users",
 		"/* /* */ SELECT */ DROP TABLE users",
 		"WITH d AS (DELETE FROM users) SELECT * FROM d",
 		"EXPLAIN ANALYZE SELECT * FROM users",
 		"EXPLAIN ANALYSE SELECT * FROM users",
 		"SELECT * FROM users FOR UPDATE",
+		"SELECT * FROM users FOR SHARE",
 		"DBCC CHECKDB",
+		// Statement-starting DDL/session/admin verbs:
+		"ENABLE TRIGGER ALL ON dbo.t",
+		"DISABLE TRIGGER ALL ON dbo.t",
+		"SET NOCOUNT ON",
+		"SET @x = 1",
+		"BACKUP DATABASE app TO DISK = '/tmp/a.bak'",
+		// Semicolon-less T-SQL write/control batches:
+		"SELECT 1 COMMIT",
+		"SELECT 1 COMMIT TRAN",
+		"SELECT 1 ROLLBACK",
+		"SELECT 1 BEGIN TRAN",
+		"SELECT 1 SAVE TRAN sp1",
+		"SELECT 1 CHECKPOINT",
+		"SELECT 1 RECEIVE TOP(1) * FROM dbo.q",
+		"SELECT 1 SEND ON CONVERSATION @h",
+		"SELECT 1 WAITFOR DELAY '00:00:05'",
+		"SELECT 1 OPEN cur",
+		"SELECT 1 CLOSE cur",
+		"SELECT 1 DEALLOCATE cur",
+		"SELECT 1 FETCH NEXT FROM cur",
+		"SELECT 1 FETCH cur",
+		"SELECT * FROM dbo.rows FETCH NEXT FROM cur",
+		"SELECT 1 MOVE FORWARD 1",
+		"SELECT 1 USE master",
+		"SELECT 1 ENABLE TRIGGER ALL ON dbo.t",
+		"SELECT 1 DISABLE TRIGGER dbo.tr ON dbo.t",
+		"SELECT 1 SET NOCOUNT ON",
+		"SELECT 1 SET @x = 1",
+		"SELECT * FROM dbo.t WHERE a = 'x' SET XACT_ABORT ON",
+		"SELECT 1 BACKUP DATABASE app TO DISK = '/tmp/a.bak'",
+		"SELECT 1 BACKUP LOG app TO DISK = '/tmp/a.trn'",
 	}
 	for _, sql := range mutations {
 		if !isMutation(sql) {
@@ -142,12 +457,23 @@ func TestStatementClassificationAndGuard(t *testing.T) {
 		}
 	}
 
-	// Deterministic fuzzing: semicolon-smuggled mutations are NEVER classified as Read.
+	// Deterministic fuzzing: semicolon-smuggled and semicolon-less T-SQL control/write batches are NEVER classified as Read.
 	rng := rand.New(rand.NewSource(42))
-	smuggled := []string{"DROP TABLE x", "DELETE FROM x", "EXEC sp_who", "UPDATE x SET a=1"}
+	smuggled := []string{
+		"DROP TABLE x", "DELETE FROM x", "EXEC sp_who", "UPDATE x SET a=1",
+		"COMMIT TRAN", "ROLLBACK", "BEGIN TRAN", "SAVE TRAN s1", "CHECKPOINT",
+		"RECEIVE TOP(1) * FROM q", "SEND ON CONVERSATION @h", "WAITFOR DELAY '00:00:01'",
+		"OPEN cur", "CLOSE cur", "DEALLOCATE cur", "FETCH NEXT FROM cur", "MOVE 1",
+		"ENABLE TRIGGER ALL ON dbo.t", "DISABLE TRIGGER ALL ON dbo.t",
+		"SET NOCOUNT ON", "SET @x = 1", "BACKUP DATABASE app TO DISK = 'x'",
+	}
 	for range 500 {
 		payload := smuggled[rng.Intn(len(smuggled))]
-		q := "SELECT " + strings.Repeat(" ", rng.Intn(4)) + "1 ; " + payload
+		sep := " ; "
+		if rng.Intn(2) == 0 {
+			sep = " " // semicolon-less T-SQL batch
+		}
+		q := "SELECT " + strings.Repeat(" ", rng.Intn(4)) + "1" + sep + payload
 		if !isMutation(q) {
 			t.Fatalf("smuggled mutation bypassed guard: %s", q)
 		}
@@ -224,6 +550,11 @@ func TestReturnsRowsAndExecDBCC(t *testing.T) {
 		"DBCC CHECKDB",
 		"DBCC SHOW_STATISTICS('dbo.users', 'IX_users')",
 		"INSERT INTO dbo.t OUTPUT INSERTED.id VALUES (1)",
+		"INSERT INTO dbo.t (a) OUTPUT 'ok', INSERTED.id VALUES (1)",
+		"UPDATE dbo.t SET a = 'x' OUTPUT INSERTED.id WHERE id = 1",
+		"UPDATE dbo.t SET output = 1 OUTPUT INSERTED.output WHERE output = 0",
+		"DELETE FROM dbo.t OUTPUT DELETED.id WHERE id = 1",
+		"MERGE INTO dbo.t USING dbo.s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.a = s.a OUTPUT $action, INSERTED.id, DELETED.id",
 	}
 	for _, q := range rowReturning {
 		if !returnsRows(q) {
@@ -233,10 +564,22 @@ func TestReturnsRowsAndExecDBCC(t *testing.T) {
 
 	nonRowReturning := []string{
 		"INSERT INTO dbo.t VALUES (1)",
+		"INSERT INTO dbo.t (id, output) VALUES (1, 'x')",
+		"INSERT INTO output (id) VALUES (1)",
 		"UPDATE dbo.t SET a = 1",
+		"UPDATE dbo.t SET output = 1",
+		"UPDATE dbo.t SET a = 1, output = 2",
+		"UPDATE dbo.t SET t.output = 1",
+		"UPDATE dbo.t SET a = output WHERE output = 0",
+		"UPDATE output SET a = 1",
 		"DELETE FROM dbo.t WHERE id = 1",
+		"DELETE FROM dbo.t WHERE output = 1",
+		"DELETE FROM output WHERE id = 1",
+		"DELETE FROM dbo.t output WHERE id = 1",
+		"CREATE TABLE output (id INT)",
 		"CREATE TABLE dbo.t (id INT)",
 		"DROP TABLE dbo.t",
+		"MERGE INTO dbo.t USING dbo.s ON t.id = s.id WHEN MATCHED THEN UPDATE SET t.output = s.output",
 	}
 	for _, q := range nonRowReturning {
 		if returnsRows(q) {
@@ -273,6 +616,21 @@ func TestTypeFormattingAndDefaultParens(t *testing.T) {
 	}
 	if got := trimDefaultParens("((1)+(2))"); got != "(1)+(2)" {
 		t.Fatalf("trimDefaultParens ((1)+(2)) -> %q", got)
+	}
+	// String-literal and quoted-identifier awareness in trimDefaultParens
+	parenCases := []struct{ in, want string }{
+		{"((N'(')+(N')'))", "(N'(')+(N')')"},
+		{"(N'hello)')", "N'hello)'"},
+		{"(N'it''s (ok)')", "N'it''s (ok)'"},
+		{"((N'a''(')+(N')''b'))", "(N'a''(')+(N')''b')"},
+		{"([a)b])", "[a)b]"},
+		{`("a)b")`, `"a)b"`},
+		{"('unclosed)", "('unclosed)"},
+	}
+	for _, tc := range parenCases {
+		if got := trimDefaultParens(tc.in); got != tc.want {
+			t.Errorf("trimDefaultParens(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 	if got := quoteIdent("my]col"); got != "[my]]col]" {
 		t.Fatalf("quoteIdent -> %q", got)
@@ -315,10 +673,42 @@ func TestValueEncodingAndJSONSafety(t *testing.T) {
 		t.Fatalf("non-16-byte UUID fallback failed: %+v", shortUID)
 	}
 
-	// Decimal []byte -> exact text
-	dec := cellWithMeta([]byte("12345.6789"), columnMeta{isDecimal: true})
-	if dec.Type != "text" || dec.Value != "12345.6789" {
-		t.Fatalf("decimal encoding failed: %+v", dec)
+	// Decimal / Money / SmallMoney []byte -> exact text
+	for _, tc := range []struct {
+		raw  string
+		meta columnMeta
+	}{
+		{"12345.6789", columnMeta{upperType: "DECIMAL", isDecimal: true}},
+		{"-19.9900", columnMeta{upperType: "MONEY", isDecimal: true}},
+		{"0.0001", columnMeta{upperType: "SMALLMONEY", isDecimal: true}},
+	} {
+		dec := cellWithMeta([]byte(tc.raw), tc.meta)
+		if dec.Type != "text" || dec.Value != tc.raw {
+			t.Fatalf("%s encoding failed: got %+v, want text %q", tc.meta.upperType, dec, tc.raw)
+		}
+	}
+
+	// SQL_VARIANT: DECIMAL/MONEY bytes -> exact text; arbitrary binary -> bytes; scalars & DATETIMEOFFSET handled cleanly
+	varMeta := columnMeta{upperType: "SQL_VARIANT", isVariant: true}
+	for _, decText := range []string{"12345.67", "-99.9500", "42", "+0.5"} {
+		v := cellWithMeta([]byte(decText), varMeta)
+		if v.Type != "text" || v.Value != decText {
+			t.Fatalf("SQL_VARIANT decimal %q -> %+v, want text", decText, v)
+		}
+	}
+	varBin := cellWithMeta([]byte{0xDE, 0xAD, 0xBE, 0xEF}, varMeta)
+	if varBin.Type != "bytes" {
+		t.Fatalf("SQL_VARIANT varbinary -> %+v, want bytes", varBin)
+	}
+	if v := cellWithMeta(int64(7), varMeta); v.Type != "int" || v.Value != int64(7) {
+		t.Fatalf("SQL_VARIANT int -> %+v", v)
+	}
+	if v := cellWithMeta(true, varMeta); v.Type != "bool" || v.Value != true {
+		t.Fatalf("SQL_VARIANT bool -> %+v", v)
+	}
+	dto := time.Date(2026, 12, 12, 9, 30, 0, 0, time.FixedZone("", 8*3600))
+	if v := cellWithMeta(dto, varMeta); v.Type != "text" || v.Value != "2026-12-12T09:30:00+08:00" {
+		t.Fatalf("SQL_VARIANT DATETIMEOFFSET -> %+v", v)
 	}
 
 	// Non-finite floats serialize as valid JSON text without error
@@ -431,11 +821,15 @@ type fakeResultSet struct {
 }
 
 type fakeHandler struct {
-	mu      sync.Mutex
-	queries []string
-	execs   []string
-	onQuery func(query string, args []driver.NamedValue) ([]fakeResultSet, error)
-	onExec  func(query string, args []driver.NamedValue) (int64, error)
+	mu            sync.Mutex
+	queries       []string
+	execs         []string
+	beginCount    int
+	commitCount   int
+	rollbackCount int
+	closeCount    int
+	onQuery       func(query string, args []driver.NamedValue) ([]fakeResultSet, error)
+	onExec        func(query string, args []driver.NamedValue) (int64, error)
 }
 
 func (h *fakeHandler) recordQuery(q string) {
@@ -448,6 +842,12 @@ func (h *fakeHandler) recordExec(q string) {
 	h.mu.Lock()
 	h.execs = append(h.execs, q)
 	h.mu.Unlock()
+}
+
+func (h *fakeHandler) counts() (begins, commits, rollbacks, closes int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.beginCount, h.commitCount, h.rollbackCount, h.closeCount
 }
 
 var (
@@ -474,16 +874,43 @@ type fakeConn struct{ h *fakeHandler }
 func (c *fakeConn) Prepare(string) (driver.Stmt, error) {
 	return nil, fmt.Errorf("prepare unsupported")
 }
-func (c *fakeConn) Close() error              { return nil }
-func (c *fakeConn) Begin() (driver.Tx, error) { return fakeTx{}, nil }
+func (c *fakeConn) Close() error {
+	c.h.mu.Lock()
+	c.h.closeCount++
+	c.h.mu.Unlock()
+	return nil
+}
+func (c *fakeConn) Begin() (driver.Tx, error) {
+	c.h.mu.Lock()
+	c.h.beginCount++
+	c.h.mu.Unlock()
+	return fakeTx{h: c.h}, nil
+}
 func (c *fakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return fakeTx{}, nil
+	c.h.mu.Lock()
+	c.h.beginCount++
+	c.h.mu.Unlock()
+	return fakeTx{h: c.h}, nil
 }
 
-type fakeTx struct{}
+type fakeTx struct{ h *fakeHandler }
 
-func (fakeTx) Commit() error   { return nil }
-func (fakeTx) Rollback() error { return nil }
+func (t fakeTx) Commit() error {
+	if t.h != nil {
+		t.h.mu.Lock()
+		t.h.commitCount++
+		t.h.mu.Unlock()
+	}
+	return nil
+}
+func (t fakeTx) Rollback() error {
+	if t.h != nil {
+		t.h.mu.Lock()
+		t.h.rollbackCount++
+		t.h.mu.Unlock()
+	}
+	return nil
+}
 
 func (c *fakeConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.h.recordQuery(query)
@@ -983,7 +1410,7 @@ func TestMetadataSchemasSequencesAndTableDDL(t *testing.T) {
 		}
 	})
 
-	t.Run("synthesizeTableDDL avoids unused queries and uses real identity seed/increment", func(t *testing.T) {
+	t.Run("synthesizeTableDDL avoids unused queries and preserves identity, computed columns, filtered/include indexes, FK ON UPDATE, and column comments", func(t *testing.T) {
 		h := &fakeHandler{
 			onQuery: func(query string, _ []driver.NamedValue) ([]fakeResultSet, error) {
 				switch {
@@ -997,46 +1424,74 @@ func TestMetadataSchemasSequencesAndTableDDL(t *testing.T) {
 						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.columns c") && strings.Contains(query, "sys.identity_columns"):
+					if !strings.Contains(query, "sys.computed_columns") {
+						t.Errorf("synthesizeTableDDL column query missing sys.computed_columns join")
+					}
+					if !strings.Contains(query, "sys.extended_properties") {
+						t.Errorf("synthesizeTableDDL column query missing column MS_Description join")
+					}
 					return []fakeResultSet{{
 						cols: []fakeCol{
 							{name: "name"}, {name: "type"}, {name: "max_len"}, {name: "prec"}, {name: "scale"},
 							{name: "nullable"}, {name: "identity"}, {name: "seed"}, {name: "inc"}, {name: "def"},
+							{name: "is_comp"}, {name: "comp_def"}, {name: "is_persisted"}, {name: "col_desc"},
 						},
 						rows: [][]driver.Value{
-							{"id", "bigint", int64(8), int64(19), int64(0), int64(0), int64(1), "100", "5", nil},
-							{"fallback_id", "int", int64(4), int64(10), int64(0), int64(0), int64(1), nil, nil, nil},
-							{"customer_id", "int", int64(4), int64(10), int64(0), int64(0), int64(0), nil, nil, nil},
-							{"note", "nvarchar", int64(-1), int64(0), int64(0), int64(1), int64(0), nil, nil, "(N'hi')"},
+							{"id", "bigint", int64(8), int64(19), int64(0), int64(0), int64(1), "100", "5", nil, int64(0), nil, int64(0), "Primary ID"},
+							{"fallback_id", "int", int64(4), int64(10), int64(0), int64(0), int64(1), nil, nil, nil, int64(0), nil, int64(0), nil},
+							{"customer_id", "int", int64(4), int64(10), int64(0), int64(0), int64(0), nil, nil, nil, int64(0), nil, int64(0), "Customer's ID"},
+							{"note", "nvarchar", int64(-1), int64(0), int64(0), int64(1), int64(0), nil, nil, "((N'(')+(N')'))", int64(0), nil, int64(0), nil},
+							{"subtotal", "decimal", int64(9), int64(18), int64(2), int64(1), int64(0), nil, nil, nil, int64(1), "([price]*[qty])", int64(0), "Computed subtotal"},
+							{"total", "decimal", int64(9), int64(18), int64(2), int64(0), int64(0), nil, nil, nil, int64(1), "([price]*[qty]+(1))", int64(1), nil},
+							{"opaque_comp", "int", int64(4), int64(10), int64(0), int64(1), int64(0), nil, nil, nil, int64(1), nil, int64(0), nil},
 						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.key_constraints kc"):
+					if !strings.Contains(query, "ic.key_ordinal > 0") {
+						t.Errorf("tableConstraints key_constraints query missing ic.key_ordinal > 0")
+					}
+					if !strings.Contains(query, "JOIN sys.indexes i") || !strings.Contains(query, "i.is_disabled") {
+						t.Errorf("tableConstraints key_constraints query missing sys.indexes.is_disabled")
+					}
 					return []fakeResultSet{{
-						cols: []fakeCol{{name: "name"}, {name: "type"}, {name: "sys"}, {name: "col"}},
-						rows: [][]driver.Value{{"PK_orders", "PK", "0", "id"}},
+						cols: []fakeCol{{name: "name"}, {name: "type"}, {name: "sys"}, {name: "col"}, {name: "en"}},
+						rows: [][]driver.Value{
+							{"PK_orders", "PK", "0", "id", "1"},
+							{"UQ_orders_disabled", "UQ", "0", "customer_id", "0"},
+						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.check_constraints cc"):
 					return []fakeResultSet{{
 						cols: []fakeCol{{name: "name"}, {name: "def"}, {name: "en"}, {name: "val"}, {name: "sys"}},
-						rows: [][]driver.Value{{"CK_orders_cust", "([customer_id]>(0))", "1", "1", "0"}},
+						rows: [][]driver.Value{
+							{"CK_orders_cust", "([customer_id]>(0))", "1", "1", "0"},
+							{"CK_orders_hidden", nil, "1", "1", "0"},
+						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.foreign_keys fk") && strings.Contains(query, "WHERE fk.parent_object_id"):
 					return []fakeResultSet{{
 						cols: []fakeCol{
 							{name: "name"}, {name: "en"}, {name: "val"}, {name: "sys"}, {name: "del"},
-							{name: "rs"}, {name: "rt"}, {name: "pc"}, {name: "rc"},
+							{name: "rs"}, {name: "rt"}, {name: "pc"}, {name: "rc"}, {name: "upd"},
 						},
 						rows: [][]driver.Value{
-							{"FK_orders_cust", "1", "1", "0", "CASCADE", "dbo", "customers", "customer_id", "id"},
+							{"FK_orders_cust", "1", "1", "0", "CASCADE", "dbo", "customers", "customer_id", "id", "SET NULL"},
 						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.indexes i"):
+					if !strings.Contains(query, "ic.key_ordinal > 0") {
+						t.Errorf("tableIndexes query missing ic.key_ordinal > 0")
+					}
 					return []fakeResultSet{{
 						cols: []fakeCol{
-							{name: "name"}, {name: "uniq"}, {name: "desc"}, {name: "status"}, {name: "kc"}, {name: "col"}, {name: "is_desc"},
+							{name: "name"}, {name: "uniq"}, {name: "desc"}, {name: "status"}, {name: "kc"},
+							{name: "col"}, {name: "is_desc"}, {name: "is_inc"}, {name: "filter"},
 						},
 						rows: [][]driver.Value{
-							{"PK_orders", "1", "CLUSTERED", "VALID", "PK_orders", "id", "0"},
-							{"IX_orders_cust", "0", "NONCLUSTERED", "VALID", nil, "customer_id", "1"},
+							{"PK_orders", "1", "CLUSTERED", "VALID", "PK_orders", "id", "0", "0", nil},
+							{"IX_orders_cust", "0", "NONCLUSTERED", "VALID", nil, "customer_id", "1", "0", "([customer_id] IS NOT NULL)"},
+							{"IX_orders_cust", "0", "NONCLUSTERED", "VALID", nil, "note", "0", "1", "([customer_id] IS NOT NULL)"},
+							{"IX_orders_cust", "0", "NONCLUSTERED", "VALID", nil, "total", "0", "1", "([customer_id] IS NOT NULL)"},
 						},
 					}}, nil
 				default:
@@ -1061,24 +1516,34 @@ func TestMetadataSchemasSequencesAndTableDDL(t *testing.T) {
 				t.Errorf("synthesizeTableDDL must not query sys.triggers")
 			}
 		}
-		if !strings.Contains(ddl, "[id] BIGINT IDENTITY(100,5) NOT NULL") {
-			t.Errorf("expected real IDENTITY(100,5) in DDL:\n%s", ddl)
+		for _, want := range []string{
+			"[id] BIGINT IDENTITY(100,5) NOT NULL",
+			"[fallback_id] INT IDENTITY(1,1) NOT NULL",
+			"[note] NVARCHAR(MAX) DEFAULT (N'(')+(N')') NULL",
+			"[subtotal] AS ([price]*[qty])",
+			"[total] AS ([price]*[qty]+(1)) PERSISTED NOT NULL",
+			"[opaque_comp] INT NULL",
+			"CONSTRAINT [CK_orders_cust] CHECK ([customer_id]>(0))",
+			"CREATE INDEX [IX_orders_cust] ON [dbo].[orders] ([customer_id] DESC) INCLUDE ([note], [total]) WHERE ([customer_id] IS NOT NULL);",
+			"EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Order''s table', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'orders';",
+			"EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Primary ID', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'orders', @level2type = N'COLUMN', @level2name = N'id';",
+			"EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Customer''s ID', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'orders', @level2type = N'COLUMN', @level2name = N'customer_id';",
+			"EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Computed subtotal', @level0type = N'SCHEMA', @level0name = N'dbo', @level1type = N'TABLE', @level1name = N'orders', @level2type = N'COLUMN', @level2name = N'subtotal';",
+		} {
+			if !strings.Contains(ddl, want) {
+				t.Errorf("missing expected DDL fragment %q in:\n%s", want, ddl)
+			}
 		}
-		if !strings.Contains(ddl, "[fallback_id] INT IDENTITY(1,1) NOT NULL") {
-			t.Errorf("expected fallback IDENTITY(1,1) in DDL:\n%s", ddl)
+		if strings.Contains(ddl, "CK_orders_hidden") || strings.Contains(ddl, "CHECK ()") {
+			t.Errorf("NULL check constraint definition must not emit CHECK (): \n%s", ddl)
 		}
-		if !strings.Contains(ddl, "CREATE INDEX [IX_orders_cust] ON [dbo].[orders] ([customer_id] DESC);") {
-			t.Errorf("expected non-constraint index in DDL:\n%s", ddl)
-		}
-		if !strings.Contains(ddl, "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N'Order''s table'") {
-			t.Errorf("expected escaped table comment in DDL:\n%s", ddl)
-		}
-		if fkDDL != "ALTER TABLE [dbo].[orders] ADD CONSTRAINT [FK_orders_cust] FOREIGN KEY ([customer_id]) REFERENCES [dbo].[customers] ([id]) ON DELETE CASCADE;" {
-			t.Errorf("unexpected fkDDL: %q", fkDDL)
+		wantFK := "ALTER TABLE [dbo].[orders] ADD CONSTRAINT [FK_orders_cust] FOREIGN KEY ([customer_id]) REFERENCES [dbo].[customers] ([id]) ON DELETE CASCADE ON UPDATE SET NULL;"
+		if fkDDL != wantFK {
+			t.Errorf("fkDDL mismatch:\ngot:  %q\nwant: %q", fkDDL, wantFK)
 		}
 	})
 
-	t.Run("details reuses shared helpers and loads stats, incoming FKs, and triggers", func(t *testing.T) {
+	t.Run("details reuses shared helpers, groups trigger events in Go, detects disabled PK/UQ, and avoids refPos key collisions", func(t *testing.T) {
 		h := &fakeHandler{
 			onQuery: func(query string, _ []driver.NamedValue) ([]fakeResultSet, error) {
 				switch {
@@ -1099,28 +1564,61 @@ func TestMetadataSchemasSequencesAndTableDDL(t *testing.T) {
 				case strings.Contains(query, "FROM sys.indexes i"):
 					return []fakeResultSet{{
 						cols: []fakeCol{
-							{name: "name"}, {name: "uniq"}, {name: "desc"}, {name: "status"}, {name: "kc"}, {name: "col"}, {name: "is_desc"},
+							{name: "name"}, {name: "uniq"}, {name: "desc"}, {name: "status"}, {name: "kc"},
+							{name: "col"}, {name: "is_desc"}, {name: "is_inc"}, {name: "filter"},
 						},
-						rows: [][]driver.Value{{"PK_orders", "1", "CLUSTERED", "VALID", "PK_orders", "id", "0"}},
+						rows: [][]driver.Value{
+							{"PK_orders", "1", "CLUSTERED", "VALID", "PK_orders", "id", "0", "0", nil},
+							{"IX_orders_cov", "0", "NONCLUSTERED", "VALID", nil, "customer_id", "0", "0", "([active]=(1))"},
+							{"IX_orders_cov", "0", "NONCLUSTERED", "VALID", nil, "note", "0", "1", "([active]=(1))"},
+						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.key_constraints kc"):
 					return []fakeResultSet{{
-						cols: []fakeCol{{name: "name"}, {name: "type"}, {name: "sys"}, {name: "col"}},
-						rows: [][]driver.Value{{"PK_orders", "PK", "0", "id"}},
+						cols: []fakeCol{{name: "name"}, {name: "type"}, {name: "sys"}, {name: "col"}, {name: "en"}},
+						rows: [][]driver.Value{
+							{"PK_orders", "PK", "0", "id", "1"},
+							{"UQ_orders_code", "UQ", "0", "code", "0"},
+						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.check_constraints cc"):
-					return []fakeResultSet{{cols: []fakeCol{{name: "name"}, {name: "def"}, {name: "en"}, {name: "val"}, {name: "sys"}}}}, nil
+					return []fakeResultSet{{
+						cols: []fakeCol{{name: "name"}, {name: "def"}, {name: "en"}, {name: "val"}, {name: "sys"}},
+						rows: [][]driver.Value{{"CK_hidden", nil, "1", "1", "0"}},
+					}}, nil
 				case strings.Contains(query, "WHERE fk.parent_object_id"):
-					return []fakeResultSet{{cols: []fakeCol{{name: "name"}, {name: "en"}, {name: "val"}, {name: "sys"}, {name: "del"}, {name: "rs"}, {name: "rt"}, {name: "pc"}, {name: "rc"}}}}, nil
+					return []fakeResultSet{{
+						cols: []fakeCol{
+							{name: "name"}, {name: "en"}, {name: "val"}, {name: "sys"}, {name: "del"},
+							{name: "rs"}, {name: "rt"}, {name: "pc"}, {name: "rc"}, {name: "upd"},
+						},
+						rows: [][]driver.Value{
+							{"FK_parent", "1", "1", "0", "NO ACTION", "dbo", "customers", "cust_id", "id", "CASCADE"},
+						},
+					}}, nil
 				case strings.Contains(query, "WHERE fk.referenced_object_id"):
+					// Two distinct FKs whose naive `schema.table.fk` concat would both be "a.b.c.fk":
 					return []fakeResultSet{{
 						cols: []fakeCol{{name: "name"}, {name: "ps"}, {name: "pt"}, {name: "en"}, {name: "del"}, {name: "pc"}, {name: "rc"}},
-						rows: [][]driver.Value{{"FK_items_order", "dbo", "order_items", "1", "NO ACTION", "order_id", "id"}},
+						rows: [][]driver.Value{
+							{"fk", "a", "b.c", "1", "NO ACTION", "col1", "id"},
+							{"fk", "a.b", "c", "1", "CASCADE", "col2", "id"},
+						},
 					}}, nil
 				case strings.Contains(query, "FROM sys.triggers tr"):
+					if strings.Contains(query, "STRING_AGG") {
+						t.Errorf("tableTriggers must not use STRING_AGG (breaks SQL Server 2012-2016)")
+					}
+					if !strings.Contains(query, "LEFT JOIN sys.trigger_events") {
+						t.Errorf("tableTriggers must LEFT JOIN sys.trigger_events")
+					}
 					return []fakeResultSet{{
 						cols: []fakeCol{{name: "name"}, {name: "timing"}, {name: "event"}, {name: "en"}, {name: "src"}},
-						rows: [][]driver.Value{{"TR_orders_audit", "AFTER", "INSERT, UPDATE", "1", "CREATE TRIGGER TR_orders_audit ON dbo.orders AFTER INSERT AS BEGIN SET NOCOUNT ON; END"}},
+						rows: [][]driver.Value{
+							{"TR_orders_audit", "AFTER", "INSERT", "1", "CREATE TRIGGER TR_orders_audit ON dbo.orders AFTER INSERT, UPDATE AS BEGIN SET NOCOUNT ON; END"},
+							{"TR_orders_audit", "AFTER", "UPDATE", "1", "CREATE TRIGGER TR_orders_audit ON dbo.orders AFTER INSERT, UPDATE AS BEGIN SET NOCOUNT ON; END"},
+							{"TR_orders_empty", "AFTER", nil, "0", ""},
+						},
 					}}, nil
 				default:
 					t.Errorf("details ran unexpected query: %s", query)
@@ -1139,8 +1637,282 @@ func TestMetadataSchemasSequencesAndTableDDL(t *testing.T) {
 		if det.Stats.NumRows == nil || *det.Stats.NumRows != 150 || det.Stats.SizeBytes == nil || *det.Stats.SizeBytes != 16384 {
 			t.Errorf("unexpected stats: %+v", det.Stats)
 		}
-		if len(det.Indexes) != 1 || len(det.Constraints) != 1 || len(det.ReferencedBy) != 1 || len(det.Triggers) != 1 {
-			t.Errorf("unexpected details counts: idx=%d cons=%d ref=%d trg=%d", len(det.Indexes), len(det.Constraints), len(det.ReferencedBy), len(det.Triggers))
+		// IndexInfo.Columns must exclude INCLUDE columns; wire JSON must not include internal fields.
+		if len(det.Indexes) != 2 || len(det.Indexes[1].Columns) != 1 || det.Indexes[1].Columns[0].Name != "customer_id" {
+			t.Fatalf("unexpected indexes: %+v", det.Indexes)
+		}
+		if rawIdx, err := json.Marshal(det.Indexes[1]); err != nil || strings.Contains(string(rawIdx), "IncludeColumns") || strings.Contains(string(rawIdx), "Filter") {
+			t.Errorf("IndexInfo JSON leaked internal fields: err=%v json=%s", err, rawIdx)
+		}
+		// PK enabled=true, UQ disabled -> enabled=false, check constraint with NULL def -> Condition==nil
+		if len(det.Constraints) != 4 {
+			t.Fatalf("expected 4 constraints, got %+v", det.Constraints)
+		}
+		if !det.Constraints[0].Enabled || det.Constraints[1].Enabled {
+			t.Errorf("expected PK enabled=true and UQ enabled=false, got %+v", det.Constraints[:2])
+		}
+		if det.Constraints[2].Kind != "check" || det.Constraints[2].Condition != nil {
+			t.Errorf("expected NULL check definition to yield nil Condition, got %+v", det.Constraints[2])
+		}
+		if rawFK, err := json.Marshal(det.Constraints[3].References); err != nil || strings.Contains(string(rawFK), "OnUpdate") {
+			t.Errorf("ForeignKeyTarget JSON leaked internal OnUpdate field: err=%v json=%s", err, rawFK)
+		}
+		// refPos struct key keeps colliding dot names distinct:
+		if len(det.ReferencedBy) != 2 || det.ReferencedBy[0].Schema != "a" || det.ReferencedBy[0].Table != "b.c" || det.ReferencedBy[1].Schema != "a.b" || det.ReferencedBy[1].Table != "c" {
+			t.Errorf("refPos struct key collision: %+v", det.ReferencedBy)
+		}
+		// Trigger events grouped in Go:
+		if len(det.Triggers) != 2 || det.Triggers[0].Event != "INSERT, UPDATE" || det.Triggers[1].Event != "" || det.Triggers[1].Enabled {
+			t.Errorf("unexpected triggers: %+v", det.Triggers)
+		}
+	})
+
+	t.Run("details loads indexes and triggers for views too", func(t *testing.T) {
+		h := &fakeHandler{
+			onQuery: func(query string, _ []driver.NamedValue) ([]fakeResultSet, error) {
+				switch {
+				case strings.Contains(query, "FROM sys.objects o"):
+					return []fakeResultSet{{
+						cols: []fakeCol{
+							{name: "id"}, {name: "type"}, {name: "created"}, {name: "modified"}, {name: "comment"}, {name: "viewdef"},
+						},
+						rows: [][]driver.Value{
+							{"99", "V", "2026-01-01 00:00:00", "2026-01-02 00:00:00", "Active orders view", "CREATE VIEW dbo.v_orders WITH SCHEMABINDING AS SELECT id FROM dbo.orders"},
+						},
+					}}, nil
+				case strings.Contains(query, "FROM sys.indexes i"):
+					return []fakeResultSet{{
+						cols: []fakeCol{
+							{name: "name"}, {name: "uniq"}, {name: "desc"}, {name: "status"}, {name: "kc"},
+							{name: "col"}, {name: "is_desc"}, {name: "is_inc"}, {name: "filter"},
+						},
+						rows: [][]driver.Value{
+							{"IX_v_orders_id", "1", "CLUSTERED", "VALID", nil, "id", "0", "0", nil},
+						},
+					}}, nil
+				case strings.Contains(query, "FROM sys.triggers tr"):
+					return []fakeResultSet{{
+						cols: []fakeCol{{name: "name"}, {name: "timing"}, {name: "event"}, {name: "en"}, {name: "src"}},
+						rows: [][]driver.Value{
+							{"TR_v_orders_ins", "INSTEAD OF", "INSERT", "1", "CREATE TRIGGER TR_v_orders_ins ON dbo.v_orders INSTEAD OF INSERT AS BEGIN SET NOCOUNT ON; END"},
+							{"TR_v_orders_ins", "INSTEAD OF", "DELETE", "1", "CREATE TRIGGER TR_v_orders_ins ON dbo.v_orders INSTEAD OF INSERT AS BEGIN SET NOCOUNT ON; END"},
+						},
+					}}, nil
+				default:
+					t.Errorf("view details ran unexpected table-only query: %s", query)
+					return []fakeResultSet{{}}, nil
+				}
+			},
+		}
+		_, _, s := newFakeSession(t, h)
+		det, err := details(s, "dbo", "v_orders")
+		if err != nil {
+			t.Fatalf("view details failed: %v", err)
+		}
+		if det.ViewQuery == nil || !strings.Contains(*det.ViewQuery, "CREATE VIEW") {
+			t.Errorf("expected view query, got %+v", det.ViewQuery)
+		}
+		if len(det.Indexes) != 1 || det.Indexes[0].Name != "IX_v_orders_id" || !det.Indexes[0].Unique {
+			t.Errorf("expected indexed view index to be loaded, got %+v", det.Indexes)
+		}
+		if len(det.Triggers) != 1 || det.Triggers[0].Timing != "INSTEAD OF" || det.Triggers[0].Event != "INSERT, DELETE" {
+			t.Errorf("expected view INSTEAD OF trigger to be loaded, got %+v", det.Triggers)
+		}
+	})
+
+	t.Run("DescribeTable filters partition columns with key_ordinal > 0", func(t *testing.T) {
+		h := &fakeHandler{
+			onQuery: func(query string, _ []driver.NamedValue) ([]fakeResultSet, error) {
+				if !strings.Contains(query, "ic.key_ordinal > 0") {
+					t.Errorf("DescribeTable PK subquery missing ic.key_ordinal > 0: %s", query)
+				}
+				return []fakeResultSet{{
+					cols: []fakeCol{
+						{name: "name"}, {name: "type"}, {name: "max_len"}, {name: "prec"}, {name: "scale"},
+						{name: "nullable"}, {name: "def"}, {name: "pk"}, {name: "comment"}, {name: "otype"},
+					},
+					rows: [][]driver.Value{
+						{"id", "bigint", int64(8), int64(19), int64(0), int64(0), nil, int64(1), nil, "U"},
+					},
+				}}, nil
+			},
+		}
+		d, id, _ := newFakeSession(t, h)
+		desc, err := d.DescribeTable(id, "dbo", "orders")
+		if err != nil || len(desc.Columns) != 1 || !desc.Columns[0].PrimaryKey {
+			t.Fatalf("DescribeTable unexpected result: desc=%+v err=%v", desc, err)
+		}
+	})
+}
+
+func TestRunQueryExplainTxPoisonCloseAndRowsAffected(t *testing.T) {
+	t.Run("EXPLAIN ANALYZE begins tx for DML when autoCommit is off, not for SELECT/DDL", func(t *testing.T) {
+		h := &fakeHandler{
+			onQuery: func(string, []driver.NamedValue) ([]fakeResultSet, error) {
+				return []fakeResultSet{{
+					cols: []fakeCol{{name: "StmtText", dbType: "NVARCHAR"}, {name: "PhysicalOp", dbType: "NVARCHAR"}},
+					rows: [][]driver.Value{{"  |--Table Update", "Table Update"}},
+				}}, nil
+			},
+		}
+		_, _, s := newFakeSession(t, h)
+		s.autoCommit = false
+
+		resSel, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-sel", SQL: "EXPLAIN ANALYZE SELECT * FROM dbo.t", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN ANALYZE SELECT failed: %v", err)
+		}
+		if resSel.InTransaction {
+			t.Fatalf("EXPLAIN ANALYZE SELECT must not begin tx")
+		}
+
+		resDDL, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-ddl", SQL: "EXPLAIN ANALYZE CREATE TABLE dbo.tmp (id INT)", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN ANALYZE DDL failed: %v", err)
+		}
+		if resDDL.InTransaction {
+			t.Fatalf("EXPLAIN ANALYZE DDL must not begin tx")
+		}
+
+		resDML, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-dml", SQL: "EXPLAIN ANALYZE UPDATE dbo.t SET a = 1", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN ANALYZE UPDATE failed: %v", err)
+		}
+		if !resDML.InTransaction {
+			t.Fatalf("EXPLAIN ANALYZE UPDATE must begin tx when autoCommit is false")
+		}
+		begins, _, _, _ := h.counts()
+		if begins != 1 {
+			t.Fatalf("expected exactly 1 tx Begin, got %d", begins)
+		}
+	})
+
+	t.Run("non-transactional admin verbs never call s.begin()", func(t *testing.T) {
+		verbs := []string{
+			"BACKUP DATABASE app TO DISK = '/tmp/a.bak'",
+			"RESTORE DATABASE app FROM DISK = '/tmp/a.bak'",
+			"RECONFIGURE",
+			"KILL 55",
+			"SHUTDOWN",
+		}
+		for _, sqlText := range verbs {
+			h := &fakeHandler{}
+			_, _, s := newFakeSession(t, h)
+			s.autoCommit = false
+			res, err := runQuery(context.Background(), s, QueryRequest{
+				QueryID: "q-admin", SQL: sqlText, MaxRows: 10, AllowMutation: true,
+			})
+			if err != nil {
+				t.Fatalf("%s failed: %v", sqlText, err)
+			}
+			begins, _, _, _ := h.counts()
+			if begins != 0 || res.InTransaction {
+				t.Errorf("%s must not begin a transaction: begins=%d inTx=%v", sqlText, begins, res.InTransaction)
+			}
+		}
+	})
+
+	t.Run("poisoned SHOWPLAN_TEXT OFF or STATISTICS PROFILE OFF closes connection cleanly", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			sql        string
+			failOffSQL string
+			autoCommit bool
+		}{
+			{"SHOWPLAN_TEXT OFF failure", "EXPLAIN SELECT 1", "SET SHOWPLAN_TEXT OFF", true},
+			{"STATISTICS PROFILE OFF failure", "EXPLAIN ANALYZE SELECT 1", "SET STATISTICS PROFILE OFF", true},
+			{"STATISTICS PROFILE OFF failure inside active tx", "EXPLAIN ANALYZE UPDATE dbo.t SET a = 1", "SET STATISTICS PROFILE OFF", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := &fakeHandler{
+					onExec: func(query string, _ []driver.NamedValue) (int64, error) {
+						if query == tc.failOffSQL {
+							return 0, errors.New("connection reset during reset")
+						}
+						return 0, nil
+					},
+					onQuery: func(string, []driver.NamedValue) ([]fakeResultSet, error) {
+						return []fakeResultSet{{
+							cols: []fakeCol{{name: "StmtText", dbType: "NVARCHAR"}, {name: "PhysicalOp", dbType: "NVARCHAR"}},
+							rows: [][]driver.Value{{"  |--Scan", "Scan"}},
+						}}, nil
+					},
+				}
+				_, _, s := newFakeSession(t, h)
+				s.autoCommit = tc.autoCommit
+				_, err := runQuery(context.Background(), s, QueryRequest{
+					QueryID: "q-poison", SQL: tc.sql, MaxRows: 10, AllowMutation: true,
+				})
+				if err == nil {
+					t.Fatalf("expected error when %s fails", tc.failOffSQL)
+				}
+				_, _, rollbacks, closes := h.counts()
+				if closes == 0 {
+					t.Fatalf("expected poisoned driver.Conn to be closed")
+				}
+				if !tc.autoCommit && rollbacks == 0 {
+					t.Fatalf("expected active tx to be rolled back on poison close")
+				}
+				// Subsequent query must fail immediately rather than running on a showplan-stuck connection.
+				if _, nextErr := runQuery(context.Background(), s, QueryRequest{QueryID: "q-next", SQL: "SELECT 1", MaxRows: 10}); nextErr == nil {
+					t.Fatalf("expected subsequent query on poisoned closed session to fail")
+				}
+			})
+		}
+	})
+
+	t.Run("UPDATE SET output = 1 uses ExecContext and RowsAffected guards negative counts", func(t *testing.T) {
+		var retCount int64 = 3
+		h := &fakeHandler{
+			onExec: func(string, []driver.NamedValue) (int64, error) {
+				return retCount, nil
+			},
+		}
+		_, _, s := newFakeSession(t, h)
+
+		res, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-upd", SQL: "UPDATE dbo.t SET output = 1 WHERE id = 2", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil {
+			t.Fatalf("UPDATE SET output = 1 failed: %v", err)
+		}
+		if len(h.queries) != 0 || len(h.execs) != 1 {
+			t.Fatalf("UPDATE SET output = 1 must use ExecContext, queries=%v execs=%v", h.queries, h.execs)
+		}
+		if res.RowsAffected == nil || *res.RowsAffected != 3 {
+			t.Fatalf("expected RowsAffected=3, got %v", res.RowsAffected)
+		}
+
+		// Negative RowsAffected (e.g. SET NOCOUNT ON / DDL) must be omitted as null so u64 IPC never breaks.
+		retCount = -1
+		resNeg, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-neg", SQL: "CREATE TABLE dbo.x (id INT)", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil {
+			t.Fatalf("CREATE TABLE failed: %v", err)
+		}
+		if resNeg.RowsAffected != nil {
+			t.Fatalf("expected nil RowsAffected for negative driver count, got %d", *resNeg.RowsAffected)
+		}
+		raw, err := json.Marshal(resNeg)
+		if err != nil || !strings.Contains(string(raw), `"rowsAffected":null`) {
+			t.Fatalf("expected rowsAffected:null in JSON, err=%v raw=%s", err, raw)
+		}
+
+		// Zero RowsAffected is valid and preserved.
+		retCount = 0
+		resZero, err := runQuery(context.Background(), s, QueryRequest{
+			QueryID: "q-zero", SQL: "DELETE FROM dbo.t WHERE 1 = 0", MaxRows: 10, AllowMutation: true,
+		})
+		if err != nil || resZero.RowsAffected == nil || *resZero.RowsAffected != 0 {
+			t.Fatalf("expected RowsAffected=0, got res=%+v err=%v", resZero, err)
 		}
 	})
 }

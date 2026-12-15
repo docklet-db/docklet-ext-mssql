@@ -4,8 +4,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -14,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "github.com/microsoft/go-mssqldb"
+	mssql "github.com/microsoft/go-mssqldb"
 )
 
 const connectTimeout = 20 * time.Second
@@ -97,10 +101,23 @@ func connectURL(config ConnectionConfig, password *string) (string, error) {
 	if config.Kind != "mssql" {
 		return "", invalidConfig(fmt.Sprintf("expected an mssql config, got %s", config.Kind))
 	}
-	if strings.TrimSpace(config.Host) == "" {
+	rawHost := strings.TrimSpace(config.Host)
+	if rawHost == "" {
 		return "", invalidConfig("host is required")
 	}
-	if config.Port <= 0 || config.Port > 65535 {
+	hostPart, instance := rawHost, ""
+	if idx := strings.IndexByte(rawHost, '\\'); idx >= 0 {
+		hostPart = strings.TrimSpace(rawHost[:idx])
+		instance = strings.TrimSpace(rawHost[idx+1:])
+		if hostPart == "" {
+			return "", invalidConfig("host is required")
+		}
+	}
+	if instance != "" {
+		if config.Port < 0 || config.Port > 65535 {
+			return "", invalidConfig("port must be between 0 and 65535")
+		}
+	} else if config.Port <= 0 || config.Port > 65535 {
 		return "", invalidConfig("port is required")
 	}
 	if strings.TrimSpace(config.User) == "" {
@@ -113,31 +130,31 @@ func connectURL(config ConnectionConfig, password *string) (string, error) {
 		return "", invalidConfig("unsupported sslMode: " + config.SSLMode)
 	}
 
-	rawHost := strings.TrimSpace(config.Host)
-	hostPart, instance := rawHost, ""
-	if idx := strings.IndexByte(rawHost, '\\'); idx >= 0 {
-		hostPart = strings.TrimSpace(rawHost[:idx])
-		instance = strings.TrimSpace(rawHost[idx+1:])
-	}
-
 	q := url.Values{}
-	q.Set("connection timeout", "20")
+	q.Set("dial timeout", "20")
 	q.Set("app name", "Docklet")
 	if db := strings.TrimSpace(config.Database); db != "" {
 		q.Set("database", db)
 	}
 	switch config.SSLMode {
-	case "disable":
+	case "disable", "":
 		q.Set("encrypt", "disable")
-	case "require", "prefer", "":
+	case "require", "prefer":
 		q.Set("encrypt", "true")
 		q.Set("TrustServerCertificate", "true")
+	}
+
+	hostField := hostPart
+	if config.Port > 0 {
+		hostField = net.JoinHostPort(hostPart, strconv.Itoa(config.Port))
+	} else if strings.Contains(hostPart, ":") && !strings.HasPrefix(hostPart, "[") {
+		hostField = "[" + hostPart + "]"
 	}
 
 	u := &url.URL{
 		Scheme:   "sqlserver",
 		User:     url.UserPassword(strings.TrimSpace(config.User), *password),
-		Host:     net.JoinHostPort(hostPart, strconv.Itoa(config.Port)),
+		Host:     hostField,
 		RawQuery: q.Encode(),
 	}
 	if instance != "" {
@@ -153,7 +170,7 @@ func dialOnce(config ConnectionConfig, password *string) (*session, error) {
 	}
 	db, err := sql.Open("sqlserver", dsn)
 	if err != nil {
-		return nil, connectError(err)
+		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
@@ -163,8 +180,11 @@ func dialOnce(config ConnectionConfig, password *string) (*session, error) {
 		err = conn.PingContext(ctx)
 	}
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		db.Close()
-		return nil, connectError(err)
+		return nil, err
 	}
 	return &session{
 		db:         db,
@@ -175,18 +195,107 @@ func dialOnce(config ConnectionConfig, password *string) (*session, error) {
 	}, nil
 }
 
-func openSession(config ConnectionConfig, password *string) (*session, error) {
-	s, err := dialOnce(config, password)
-	if err != nil && (config.SSLMode == "prefer" || config.SSLMode == "") {
-		if e, ok := err.(*DatabaseError); !ok || (e.Code != "authenticationFailed" && e.Code != "invalidConfig") {
-			plain := config
-			plain.SSLMode = "disable"
-			if fb, ferr := dialOnce(plain, password); ferr == nil {
-				return fb, nil
-			}
+func shouldFallbackToPlaintext(err error) bool {
+	if err == nil {
+		return false
+	}
+	var de *DatabaseError
+	if errors.As(err, &de) {
+		return false
+	}
+	var me mssql.Error
+	if errors.As(err, &me) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "dial" {
+			return false
+		}
+		if opErr.Op == "read" || opErr.Op == "write" {
+			return true
 		}
 	}
-	return s, err
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return true
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"server does not support encryption",
+		"encrypt negotiation failed",
+		"tls",
+		"ssl",
+		"handshake",
+		"x509",
+		"certificate",
+		"encryption",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func openSessionWith(config ConnectionConfig, password *string, dial func(ConnectionConfig, *string) (*session, error)) (*session, error) {
+	s, err := dial(config, password)
+	if err == nil {
+		return s, nil
+	}
+	if config.SSLMode == "prefer" && shouldFallbackToPlaintext(err) {
+		plain := config
+		plain.SSLMode = "disable"
+		fb, ferr := dial(plain, password)
+		if ferr == nil {
+			return fb, nil
+		}
+		fbErr := connectError(ferr)
+		if fbErr.Code == "authenticationFailed" {
+			return nil, fbErr
+		}
+		tlsErr := connectError(err)
+		return nil, &DatabaseError{
+			Code:    "connectionFailed",
+			Message: fmt.Sprintf("TLS connection failed (%s); plaintext fallback also failed: %s", tlsErr.Message, fbErr.Message),
+		}
+	}
+	return nil, connectError(err)
+}
+
+func openSession(config ConnectionConfig, password *string) (*session, error) {
+	return openSessionWith(config, password, dialOnce)
+}
+
+// poisonClose discards and closes the underlying connection without acquiring s.opMu
+// (caller must already hold s.opMu). Used when session-level state (e.g. SHOWPLAN)
+// cannot be restored cleanly.
+func (s *session) poisonClose() {
+	_ = s.end(false)
+	if s.conn != nil {
+		_ = s.conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = s.conn.Close()
+	}
+	if s.db != nil {
+		_ = s.db.Close()
+	}
 }
 
 func (s *session) close() error {
@@ -382,17 +491,65 @@ func trimDefaultParens(s string) string {
 		depth := 0
 		balanced := true
 		for i := 0; i < len(t)-1; i++ {
-			if t[i] == '(' {
+			switch t[i] {
+			case '\'':
+				closed := false
+				for i++; i < len(t)-1; i++ {
+					if t[i] == '\'' {
+						if i+1 < len(t)-1 && t[i+1] == '\'' {
+							i++
+							continue
+						}
+						closed = true
+						break
+					}
+				}
+				if !closed {
+					balanced = false
+				}
+			case '"':
+				closed := false
+				for i++; i < len(t)-1; i++ {
+					if t[i] == '"' {
+						if i+1 < len(t)-1 && t[i+1] == '"' {
+							i++
+							continue
+						}
+						closed = true
+						break
+					}
+				}
+				if !closed {
+					balanced = false
+				}
+			case '[':
+				closed := false
+				for i++; i < len(t)-1; i++ {
+					if t[i] == ']' {
+						if i+1 < len(t)-1 && t[i+1] == ']' {
+							i++
+							continue
+						}
+						closed = true
+						break
+					}
+				}
+				if !closed {
+					balanced = false
+				}
+			case '(':
 				depth++
-			} else if t[i] == ')' {
+			case ')':
 				depth--
 				if depth == 0 {
 					balanced = false
-					break
 				}
 			}
+			if !balanced {
+				break
+			}
 		}
-		if !balanced {
+		if !balanced || depth != 1 {
 			break
 		}
 		t = strings.TrimSpace(t[1 : len(t)-1])
@@ -421,7 +578,8 @@ func (d *MssqlDriver) DescribeTable(id, schema, table string) (TableDescription,
 			LEFT JOIN (
 				SELECT ic.object_id, ic.column_id
 				FROM sys.indexes i
-				JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+				JOIN sys.index_columns ic
+				  ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0 AND ic.key_ordinal > 0
 				WHERE i.is_primary_key = 1
 			) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
 			LEFT JOIN sys.extended_properties ep
@@ -636,7 +794,7 @@ func scanStatisticsProfileRows(rows *sql.Rows, request QueryRequest, result *Que
 	return nil
 }
 
-func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResult, error) {
+func runQuery(ctx context.Context, s *session, request QueryRequest) (res QueryResult, retErr error) {
 	started := time.Now()
 	stmt := strings.TrimSpace(request.SQL)
 	result := QueryResult{QueryID: request.QueryID, Columns: []QueryColumn{}, Rows: [][]Value{}}
@@ -660,7 +818,16 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 			if _, err := s.on().ExecContext(ctx, "SET SHOWPLAN_TEXT ON"); err != nil {
 				return fail(err)
 			}
-			defer func() { _, _ = s.on().ExecContext(context.Background(), "SET SHOWPLAN_TEXT OFF") }()
+			defer func() {
+				offCtx, offCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer offCancel()
+				if _, offErr := s.on().ExecContext(offCtx, "SET SHOWPLAN_TEXT OFF"); offErr != nil {
+					s.poisonClose()
+					if retErr == nil {
+						res, retErr = fail(offErr)
+					}
+				}
+			}()
 			rows, err := s.on().QueryContext(ctx, inner)
 			if err != nil {
 				return fail(err)
@@ -671,10 +838,24 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 			}
 			return finish()
 		}
+		if shouldBeginTx(inner) {
+			if err := s.begin(); err != nil {
+				return fail(err)
+			}
+		}
 		if _, err := s.on().ExecContext(ctx, "SET STATISTICS PROFILE ON"); err != nil {
 			return fail(err)
 		}
-		defer func() { _, _ = s.on().ExecContext(context.Background(), "SET STATISTICS PROFILE OFF") }()
+		defer func() {
+			offCtx, offCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer offCancel()
+			if _, offErr := s.on().ExecContext(offCtx, "SET STATISTICS PROFILE OFF"); offErr != nil {
+				s.poisonClose()
+				if retErr == nil {
+					res, retErr = fail(offErr)
+				}
+			}
+		}()
 		rows, err := s.on().QueryContext(ctx, inner)
 		if err != nil {
 			return fail(err)
@@ -686,7 +867,7 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 		return finish()
 	}
 
-	if isMutation(stmt) && !isDDL(stmt) {
+	if shouldBeginTx(stmt) {
 		if err := s.begin(); err != nil {
 			return fail(err)
 		}
@@ -697,7 +878,7 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (QueryResul
 		if err != nil {
 			return fail(err)
 		}
-		if n, err := done.RowsAffected(); err == nil {
+		if n, err := done.RowsAffected(); err == nil && n >= 0 {
 			result.RowsAffected = &n
 		}
 		return finish()

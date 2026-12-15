@@ -79,13 +79,18 @@ func tableIndexes(s *session, objID string) ([]IndexInfo, error) {
 		       CASE WHEN i.is_disabled = 1 THEN 'DISABLED' ELSE 'VALID' END,
 		       kc.name,
 		       c.name,
-		       CASE WHEN ic.is_descending_key = 1 THEN '1' ELSE '0' END
+		       CASE WHEN ic.is_descending_key = 1 THEN '1' ELSE '0' END,
+		       CASE WHEN ic.is_included_column = 1 THEN '1' ELSE '0' END,
+		       i.filter_definition
 		FROM sys.indexes i
-		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+		JOIN sys.index_columns ic
+		  ON ic.object_id = i.object_id
+		 AND ic.index_id = i.index_id
+		 AND ((ic.is_included_column = 0 AND ic.key_ordinal > 0) OR ic.is_included_column = 1)
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 		LEFT JOIN sys.key_constraints kc ON kc.parent_object_id = i.object_id AND kc.unique_index_id = i.index_id
 		WHERE i.object_id = CAST(@p1 AS INT) AND i.index_id > 0 AND i.name IS NOT NULL
-		ORDER BY i.is_primary_key DESC, i.name, ic.key_ordinal`, sql.Named("p1", objID))
+		ORDER BY i.is_primary_key DESC, i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id`, sql.Named("p1", objID))
 	if err != nil {
 		return nil, err
 	}
@@ -104,12 +109,17 @@ func tableIndexes(s *session, objID string) ([]IndexInfo, error) {
 				IndexType:  r[2].String,
 				Status:     r[3].String,
 				Constraint: nullStrPtr(r[4]),
+				Filter:     nullStrPtr(r[8]),
 			})
 		}
-		indexes[pos].Columns = append(indexes[pos].Columns, IndexColumn{
-			Name:       r[5].String,
-			Descending: r[6].String == "1",
-		})
+		if r[7].String == "1" {
+			indexes[pos].IncludeColumns = append(indexes[pos].IncludeColumns, r[5].String)
+		} else {
+			indexes[pos].Columns = append(indexes[pos].Columns, IndexColumn{
+				Name:       r[5].String,
+				Descending: r[6].String == "1",
+			})
+		}
 	}
 	return indexes, nil
 }
@@ -122,9 +132,15 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 		SELECT kc.name,
 		       kc.type,
 		       CASE WHEN kc.is_system_named = 1 THEN '1' ELSE '0' END,
-		       c.name
+		       c.name,
+		       CASE WHEN i.is_disabled = 1 THEN '0' ELSE '1' END
 		FROM sys.key_constraints kc
-		JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id AND ic.is_included_column = 0
+		JOIN sys.indexes i ON i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id
+		JOIN sys.index_columns ic
+		  ON ic.object_id = kc.parent_object_id
+		 AND ic.index_id = kc.unique_index_id
+		 AND ic.is_included_column = 0
+		 AND ic.key_ordinal > 0
 		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
 		WHERE kc.parent_object_id = CAST(@p1 AS INT)
 		ORDER BY CASE WHEN kc.type = 'PK' THEN 0 ELSE 1 END, kc.name, ic.key_ordinal`, sql.Named("p1", objID))
@@ -146,7 +162,7 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 				Name:          name,
 				Kind:          kind,
 				Columns:       []string{},
-				Enabled:       true,
+				Enabled:       r[4].String == "1",
 				Validated:     true,
 				GeneratedName: r[2].String == "1",
 			})
@@ -168,7 +184,12 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 		return nil, err
 	}
 	for _, r := range chkRows {
-		cond := trimDefaultParens(r[1].String)
+		var cond *string
+		if raw := nullStrPtr(r[1]); raw != nil {
+			if trimmed := trimDefaultParens(*raw); trimmed != "" {
+				cond = &trimmed
+			}
+		}
 		constraints = append(constraints, ConstraintInfo{
 			Name:          r[0].String,
 			Kind:          "check",
@@ -176,7 +197,7 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 			Enabled:       r[2].String == "1",
 			Validated:     r[3].String == "1",
 			GeneratedName: r[4].String == "1",
-			Condition:     &cond,
+			Condition:     cond,
 		})
 	}
 
@@ -190,7 +211,8 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 		       rs.name,
 		       rt.name,
 		       pc.name,
-		       rc.name
+		       rc.name,
+		       REPLACE(fk.update_referential_action_desc, '_', ' ')
 		FROM sys.foreign_keys fk
 		JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
 		JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
@@ -221,6 +243,7 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 					Table:    r[6].String,
 					Columns:  []string{},
 					OnDelete: r[4].String,
+					OnUpdate: r[9].String,
 				},
 			})
 		}
@@ -229,6 +252,56 @@ func tableConstraints(s *session, objID string) ([]ConstraintInfo, error) {
 	}
 
 	return constraints, nil
+}
+
+func tableTriggers(s *session, objID string) ([]TriggerInfo, error) {
+	trgRows, err := s.text(`
+		SELECT tr.name,
+		       CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END,
+		       te.type_desc,
+		       CASE WHEN tr.is_disabled = 1 THEN '0' ELSE '1' END,
+		       ISNULL(OBJECT_DEFINITION(tr.object_id), '')
+		FROM sys.triggers tr
+		LEFT JOIN sys.trigger_events te ON te.object_id = tr.object_id
+		WHERE tr.parent_id = CAST(@p1 AS INT)
+		ORDER BY tr.name, te.type`, sql.Named("p1", objID))
+	if err != nil {
+		return nil, err
+	}
+	triggers := []TriggerInfo{}
+	trgPos := map[string]int{}
+	eventsByTrg := [][]string{}
+	for _, r := range trgRows {
+		name := r[0].String
+		pos, ok := trgPos[name]
+		if !ok {
+			pos = len(triggers)
+			trgPos[name] = pos
+			triggers = append(triggers, TriggerInfo{
+				Name:    name,
+				Timing:  r[1].String,
+				Enabled: r[3].String == "1",
+				Source:  strings.TrimSpace(r[4].String),
+			})
+			eventsByTrg = append(eventsByTrg, nil)
+		}
+		if ev := nullStrPtr(r[2]); ev != nil {
+			dup := false
+			for _, existing := range eventsByTrg[pos] {
+				if existing == *ev {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				eventsByTrg[pos] = append(eventsByTrg[pos], *ev)
+			}
+		}
+	}
+	for i := range triggers {
+		triggers[i].Event = strings.Join(eventsByTrg[i], ", ")
+	}
+	return triggers, nil
 }
 
 func details(s *session, schema, table string) (TableDetails, error) {
@@ -250,6 +323,12 @@ func details(s *session, schema, table string) (TableDetails, error) {
 	out.ViewQuery = meta.viewQuery
 
 	if meta.objType == "V" {
+		if out.Indexes, err = tableIndexes(s, objID); err != nil {
+			return out, err
+		}
+		if out.Triggers, err = tableTriggers(s, objID); err != nil {
+			return out, err
+		}
 		return out, nil
 	}
 
@@ -290,9 +369,10 @@ func details(s *session, schema, table string) (TableDetails, error) {
 	if err != nil {
 		return out, err
 	}
-	refPos := map[string]int{}
+	type refKey struct{ schema, table, name string }
+	refPos := map[refKey]int{}
 	for _, r := range refRows {
-		key := r[1].String + "." + r[2].String + "." + r[0].String
+		key := refKey{schema: r[1].String, table: r[2].String, name: r[0].String}
 		pos, ok := refPos[key]
 		if !ok {
 			pos = len(out.ReferencedBy)
@@ -311,39 +391,8 @@ func details(s *session, schema, table string) (TableDetails, error) {
 		out.ReferencedBy[pos].ReferencedColumns = append(out.ReferencedBy[pos].ReferencedColumns, r[6].String)
 	}
 
-	// Triggers.
-	trgRows, err := s.text(`
-		SELECT tr.name,
-		       CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END,
-		       ISNULL((SELECT STRING_AGG(te.type_desc, ', ') FROM sys.trigger_events te WHERE te.object_id = tr.object_id), ''),
-		       CASE WHEN tr.is_disabled = 1 THEN '0' ELSE '1' END,
-		       ISNULL(OBJECT_DEFINITION(tr.object_id), '')
-		FROM sys.triggers tr
-		WHERE tr.parent_id = CAST(@p1 AS INT)
-		ORDER BY tr.name`, sql.Named("p1", objID))
-	if err != nil {
-		// SQL Server < 2017 lacks STRING_AGG; fall back cleanly.
-		trgRows, err = s.text(`
-			SELECT tr.name,
-			       CASE WHEN tr.is_instead_of_trigger = 1 THEN 'INSTEAD OF' ELSE 'AFTER' END,
-			       '',
-			       CASE WHEN tr.is_disabled = 1 THEN '0' ELSE '1' END,
-			       ISNULL(OBJECT_DEFINITION(tr.object_id), '')
-			FROM sys.triggers tr
-			WHERE tr.parent_id = CAST(@p1 AS INT)
-			ORDER BY tr.name`, sql.Named("p1", objID))
-		if err != nil {
-			return out, err
-		}
-	}
-	for _, r := range trgRows {
-		out.Triggers = append(out.Triggers, TriggerInfo{
-			Name:    r[0].String,
-			Timing:  r[1].String,
-			Event:   r[2].String,
-			Enabled: r[3].String == "1",
-			Source:  strings.TrimSpace(r[4].String),
-		})
+	if out.Triggers, err = tableTriggers(s, objID); err != nil {
+		return out, err
 	}
 
 	return out, nil
@@ -368,11 +417,18 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		       CASE WHEN c.is_identity = 1 THEN 1 ELSE 0 END,
 		       CAST(ic.seed_value AS NVARCHAR(64)),
 		       CAST(ic.increment_value AS NVARCHAR(64)),
-		       dc.definition
+		       dc.definition,
+		       CASE WHEN c.is_computed = 1 THEN 1 ELSE 0 END,
+		       cc.definition,
+		       CASE WHEN cc.is_persisted = 1 THEN 1 ELSE 0 END,
+		       CAST(ep.value AS NVARCHAR(4000))
 		FROM sys.columns c
 		JOIN sys.types t ON t.user_type_id = c.user_type_id
 		LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id
 		LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+		LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+		LEFT JOIN sys.extended_properties ep
+		  ON ep.class = 1 AND ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description'
 		WHERE c.object_id = CAST(@p1 AS INT)
 		ORDER BY c.column_id`, sql.Named("p1", meta.objID))
 	if err != nil {
@@ -380,20 +436,42 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 	}
 	defer colRows.Close()
 
+	type colComment struct{ column, comment string }
+	var colComments []colComment
 	var lines []string
 	for colRows.Next() {
 		var (
-			name, typeName           string
-			maxLen, precision, scale int64
-			nullable, identity       int64
-			seedVal, incVal, defVal  sql.NullString
+			name, typeName                      string
+			maxLen, precision, scale            int64
+			nullable, identity                  int64
+			seedVal, incVal, defVal             sql.NullString
+			isComputed, isPersisted             int64
+			compDef, colDesc                    sql.NullString
 		)
-		if err := colRows.Scan(&name, &typeName, &maxLen, &precision, &scale, &nullable, &identity, &seedVal, &incVal, &defVal); err != nil {
+		if err := colRows.Scan(
+			&name, &typeName, &maxLen, &precision, &scale, &nullable, &identity,
+			&seedVal, &incVal, &defVal, &isComputed, &compDef, &isPersisted, &colDesc,
+		); err != nil {
 			return "", "", queryError(err, "")
+		}
+		if cm := nullStrPtr(colDesc); cm != nil {
+			colComments = append(colComments, colComment{column: name, comment: *cm})
 		}
 		var b strings.Builder
 		b.WriteString("  ")
 		b.WriteString(quoteIdent(name))
+		if compExpr := nullStrPtr(compDef); isComputed == 1 && compExpr != nil {
+			b.WriteString(" AS ")
+			b.WriteString(*compExpr)
+			if isPersisted == 1 {
+				b.WriteString(" PERSISTED")
+				if nullable == 0 {
+					b.WriteString(" NOT NULL")
+				}
+			}
+			lines = append(lines, b.String())
+			continue
+		}
 		b.WriteByte(' ')
 		b.WriteString(formatColumnType(typeName, maxLen, precision, scale))
 		if identity == 1 {
@@ -450,7 +528,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 			}
 			lines = append(lines, fmt.Sprintf("  CONSTRAINT %s UNIQUE (%s)", quoteIdent(c.Name), strings.Join(cols, ", ")))
 		case "check":
-			if c.Condition != nil {
+			if c.Condition != nil && *c.Condition != "" {
 				lines = append(lines, fmt.Sprintf("  CONSTRAINT %s CHECK (%s)", quoteIdent(c.Name), *c.Condition))
 			}
 		case "foreignKey":
@@ -471,6 +549,9 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 				if c.References.OnDelete != "" && c.References.OnDelete != "NO ACTION" {
 					stmt += " ON DELETE " + c.References.OnDelete
 				}
+				if c.References.OnUpdate != "" && c.References.OnUpdate != "NO ACTION" {
+					stmt += " ON UPDATE " + c.References.OnUpdate
+				}
 				fkStmts = append(fkStmts, stmt+";")
 			}
 		}
@@ -480,7 +561,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 	fmt.Fprintf(&ddl, "CREATE TABLE %s.%s (\n%s\n);", quoteIdent(schema), quoteIdent(table), strings.Join(lines, ",\n"))
 
 	for _, idx := range indexes {
-		if idx.Constraint != nil {
+		if idx.Constraint != nil || len(idx.Columns) == 0 {
 			continue
 		}
 		cols := make([]string, len(idx.Columns))
@@ -494,13 +575,28 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		if idx.Unique {
 			unique = "UNIQUE "
 		}
-		fmt.Fprintf(&ddl, "\n\nCREATE %sINDEX %s ON %s.%s (%s);",
+		fmt.Fprintf(&ddl, "\n\nCREATE %sINDEX %s ON %s.%s (%s)",
 			unique, quoteIdent(idx.Name), quoteIdent(schema), quoteIdent(table), strings.Join(cols, ", "))
+		if len(idx.IncludeColumns) > 0 {
+			inc := make([]string, len(idx.IncludeColumns))
+			for i, col := range idx.IncludeColumns {
+				inc[i] = quoteIdent(col)
+			}
+			fmt.Fprintf(&ddl, " INCLUDE (%s)", strings.Join(inc, ", "))
+		}
+		if idx.Filter != nil {
+			fmt.Fprintf(&ddl, " WHERE %s", *idx.Filter)
+		}
+		ddl.WriteByte(';')
 	}
 
 	if meta.comment != nil {
 		fmt.Fprintf(&ddl, "\n\nEXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = %s, @level0type = N'SCHEMA', @level0name = %s, @level1type = N'TABLE', @level1name = %s;",
 			quoteTSQLString(*meta.comment), quoteTSQLString(schema), quoteTSQLString(table))
+	}
+	for _, cc := range colComments {
+		fmt.Fprintf(&ddl, "\n\nEXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = %s, @level0type = N'SCHEMA', @level0name = %s, @level1type = N'TABLE', @level1name = %s, @level2type = N'COLUMN', @level2name = %s;",
+			quoteTSQLString(cc.comment), quoteTSQLString(schema), quoteTSQLString(table), quoteTSQLString(cc.column))
 	}
 
 	return ddl.String(), strings.Join(fkStmts, "\n"), nil

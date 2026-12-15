@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	APIVersion    = "0.1.5"
+	APIVersion    = "0.1.6"
 	maxFrameBytes = 128 << 20
 )
 
@@ -176,12 +176,14 @@ type IndexColumn struct {
 }
 
 type IndexInfo struct {
-	Name       string        `json:"name"`
-	Columns    []IndexColumn `json:"columns"`
-	Unique     bool          `json:"unique"`
-	IndexType  string        `json:"indexType"`
-	Status     string        `json:"status"`
-	Constraint *string       `json:"constraint"`
+	Name           string        `json:"name"`
+	Columns        []IndexColumn `json:"columns"`
+	Unique         bool          `json:"unique"`
+	IndexType      string        `json:"indexType"`
+	Status         string        `json:"status"`
+	Constraint     *string       `json:"constraint"`
+	IncludeColumns []string      `json:"-"`
+	Filter         *string       `json:"-"`
 }
 
 type ForeignKeyTarget struct {
@@ -189,6 +191,7 @@ type ForeignKeyTarget struct {
 	Table    string   `json:"table"`
 	Columns  []string `json:"columns"`
 	OnDelete string   `json:"onDelete"`
+	OnUpdate string   `json:"-"`
 }
 
 type ConstraintInfo struct {

@@ -276,23 +276,40 @@ func mssqlErrNumber(err error) (int32, bool) {
 	return 0, false
 }
 
-func isAuthErrNumber(num int32) bool {
+func isNonCredentialConnectErr(num int32) bool {
 	switch num {
-	case 18456, 18452, 18470, 18487, 18488:
+	case 4060, 40532, 40615, 18451, 18461, 18470, 18487, 18488, 18452:
 		return true
 	}
 	return false
 }
 
 func connectError(err error) *DatabaseError {
-	if num, ok := mssqlErrNumber(err); ok && isAuthErrNumber(num) {
-		return &DatabaseError{Code: "authenticationFailed"}
+	if de, ok := err.(*DatabaseError); ok {
+		return de
 	}
-	msg := redactSecrets(err.Error())
-	if strings.Contains(strings.ToLower(msg), "login failed") {
-		return &DatabaseError{Code: "authenticationFailed"}
+	var me mssql.Error
+	if errors.As(err, &me) {
+		chain := me.All
+		if len(chain) == 0 {
+			chain = []mssql.Error{me}
+		}
+		has18456 := false
+		hasOtherErr := false
+		for _, e := range chain {
+			if isNonCredentialConnectErr(e.Number) || (e.Number != 0 && e.Number != 18456) {
+				hasOtherErr = true
+				break
+			}
+			if e.Number == 18456 {
+				has18456 = true
+			}
+		}
+		if has18456 && !hasOtherErr {
+			return &DatabaseError{Code: "authenticationFailed"}
+		}
 	}
-	return &DatabaseError{Code: "connectionFailed", Message: msg}
+	return &DatabaseError{Code: "connectionFailed", Message: redactSecrets(err.Error())}
 }
 
 func queryError(err error, queryID string) *DatabaseError {
@@ -368,6 +385,7 @@ func resultType(c *sql.ColumnType) string {
 type columnMeta struct {
 	upperType string
 	isDecimal bool
+	isVariant bool
 	isUUID    bool
 	isDate    bool
 	isTime    bool
@@ -375,13 +393,52 @@ type columnMeta struct {
 
 func newColumnMeta(c *sql.ColumnType) columnMeta {
 	u := strings.ToUpper(strings.TrimSpace(c.DatabaseTypeName()))
-	return columnMeta{
-		upperType: u,
-		isDecimal: u == "DECIMAL" || u == "NUMERIC" || u == "MONEY" || u == "SMALLMONEY",
-		isUUID:    u == "UNIQUEIDENTIFIER",
-		isDate:    u == "DATE",
-		isTime:    u == "TIME",
+	base := u
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
 	}
+	return columnMeta{
+		upperType: base,
+		isDecimal: base == "DECIMAL" || base == "NUMERIC" || base == "MONEY" || base == "SMALLMONEY",
+		isVariant: base == "SQL_VARIANT",
+		isUUID:    base == "UNIQUEIDENTIFIER",
+		isDate:    base == "DATE",
+		isTime:    base == "TIME",
+	}
+}
+
+func isDecimalASCII(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	i := 0
+	if b[0] == '-' || b[0] == '+' {
+		i++
+		if i >= len(b) {
+			return false
+		}
+	}
+	digitsBefore := 0
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		digitsBefore++
+		i++
+	}
+	if digitsBefore == 0 {
+		return false
+	}
+	if i == len(b) {
+		return true
+	}
+	if b[i] != '.' {
+		return false
+	}
+	i++
+	digitsAfter := 0
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		digitsAfter++
+		i++
+	}
+	return digitsAfter > 0 && i == len(b)
 }
 
 func formatTimeValue(t time.Time, meta columnMeta) string {
@@ -396,6 +453,11 @@ func formatTimeValue(t time.Time, meta columnMeta) string {
 	}
 	if meta.upperType == "DATETIMEOFFSET" {
 		return t.Format(time.RFC3339Nano)
+	}
+	if meta.isVariant {
+		if _, offset := t.Zone(); offset != 0 {
+			return t.Format(time.RFC3339Nano)
+		}
 	}
 	if t.Nanosecond() == 0 {
 		return t.Format("2006-01-02 15:04:05")
@@ -447,6 +509,9 @@ func cellWithMeta(v any, meta columnMeta) Value {
 			}
 		}
 		if meta.isDecimal {
+			return Value{Type: "text", Value: string(x)}
+		}
+		if meta.isVariant && isDecimalASCII(x) {
 			return Value{Type: "text", Value: string(x)}
 		}
 		cp := make(byteArray, len(x))

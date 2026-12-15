@@ -22,7 +22,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test ./...
+      - run: go test -race ./...
 
   release:
     needs: test
@@ -36,7 +36,7 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           mkdir -p packages
-          for target in darwin:arm64:darwin-arm64 darwin:amd64:darwin-x64 linux:amd64:linux-x64 windows:amd64:windows-x64 windows:arm64:windows-arm64; do
+          for target in darwin:arm64:darwin-arm64 darwin:amd64:darwin-x64 linux:amd64:linux-x64 linux:arm64:linux-arm64 windows:amd64:windows-x64 windows:arm64:windows-arm64; do
             os="${target%%:*}"; rest="${target#*:}"; arch="${rest%%:*}"; platform="${rest#*:}"
             ./scripts/package.sh "$os" "$arch"
             tar -czf "packages/docklet-driver-mssql-$version-$platform.tar.gz" -C dist/mssql .
