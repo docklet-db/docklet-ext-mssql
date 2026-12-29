@@ -46,8 +46,8 @@ func TestManifestMatchesConstants(t *testing.T) {
 	if m.Version != DriverVersion {
 		t.Fatalf("manifest version %q != DriverVersion %q", m.Version, DriverVersion)
 	}
-	if DriverVersion != "0.1.2" {
-		t.Fatalf("DriverVersion = %q, want 0.1.2", DriverVersion)
+	if DriverVersion != "0.1.3" {
+		t.Fatalf("DriverVersion = %q, want 0.1.3", DriverVersion)
 	}
 	if m.APIVersion != APIVersion {
 		t.Fatalf("manifest apiVersion %q != APIVersion %q", m.APIVersion, APIVersion)
@@ -1915,4 +1915,19 @@ func TestRunQueryExplainTxPoisonCloseAndRowsAffected(t *testing.T) {
 			t.Fatalf("expected RowsAffected=0, got res=%+v err=%v", resZero, err)
 		}
 	})
+}
+
+func TestMssqlQueryErrorWithServerContext(t *testing.T) {
+	err := queryErrorWithContext(
+		mssql.Error{Number: 208, Message: "Invalid object name 'dbo.missing'."},
+		"q1",
+		"Microsoft SQL Server 2022 (RTM-CU12) - 16.0.4115.5",
+		"describe_table",
+	)
+	if err.SQLState == nil || *err.SQLState != "MSSQL-208" {
+		t.Fatalf("expected MSSQL-208, got %#v", err.SQLState)
+	}
+	if !strings.Contains(err.Message, "server: Microsoft SQL Server 2022") || !strings.Contains(err.Message, "MSSQL-208") || !strings.Contains(err.Message, "op: describe_table") {
+		t.Fatalf("missing server/op diagnostic context: %q", err.Message)
+	}
 }

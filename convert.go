@@ -312,16 +312,35 @@ func connectError(err error) *DatabaseError {
 	return &DatabaseError{Code: "connectionFailed", Message: redactSecrets(err.Error())}
 }
 
-func queryError(err error, queryID string) *DatabaseError {
+func queryErrorWithContext(err error, queryID, server, op string) *DatabaseError {
 	if errors.Is(err, context.Canceled) {
 		return &DatabaseError{Code: "cancelled", Query: queryID}
 	}
 	var state *string
+	var stateStr string
 	if num, ok := mssqlErrNumber(err); ok {
-		s := fmt.Sprintf("MSSQL-%d", num)
-		state = &s
+		stateStr = fmt.Sprintf("MSSQL-%d", num)
+		state = &stateStr
 	}
-	return &DatabaseError{Code: "query", Message: redactSecrets(err.Error()), SQLState: state}
+	msg := redactSecrets(err.Error())
+	ctxParts := make([]string, 0, 3)
+	if srv := strings.TrimSpace(server); srv != "" {
+		ctxParts = append(ctxParts, "server: "+srv)
+	}
+	if stateStr != "" {
+		ctxParts = append(ctxParts, stateStr)
+	}
+	if opName := strings.TrimSpace(op); opName != "" {
+		ctxParts = append(ctxParts, "op: "+opName)
+	}
+	if len(ctxParts) > 0 && !strings.Contains(msg, "\n[server:") {
+		msg += "\n[" + strings.Join(ctxParts, " | ") + "]"
+	}
+	return &DatabaseError{Code: "query", Message: msg, SQLState: state}
+}
+
+func queryError(err error, queryID string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, "", "")
 }
 
 // formatColumnType renders SQL Server sys.columns metadata into canonical T-SQL type names.

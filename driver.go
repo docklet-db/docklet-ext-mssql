@@ -28,10 +28,15 @@ type session struct {
 	conn       *sql.Conn
 	user       string
 	database   string
+	serverInfo string
 	opMu       sync.Mutex
 	mu         sync.Mutex
 	autoCommit bool
 	tx         *sql.Tx
+}
+
+func (s *session) queryErr(err error, queryID, op string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, s.serverInfo, op)
 }
 
 type queryer interface {
@@ -321,12 +326,12 @@ func (s *session) strings(query string, args ...any) ([]string, error) {
 func (s *session) text(query string, args ...any) ([][]sql.NullString, error) {
 	rows, err := s.on().QueryContext(context.Background(), query, args...)
 	if err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	targets := make([]any, len(cols))
 	out := [][]sql.NullString{}
@@ -336,19 +341,24 @@ func (s *session) text(query string, args ...any) ([][]sql.NullString, error) {
 			targets[i] = &row[i]
 		}
 		if err := rows.Scan(targets...); err != nil {
-			return nil, queryError(err, "")
+			return nil, s.queryErr(err, "", "metadata")
 		}
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	return out, nil
 }
 
 func (s *session) serverVersion() *string {
+	if s.serverInfo != "" {
+		v := s.serverInfo
+		return &v
+	}
 	if found, err := s.strings("SELECT CAST(@@VERSION AS NVARCHAR(512))"); err == nil && len(found) > 0 && strings.TrimSpace(found[0]) != "" {
 		first := strings.TrimSpace(strings.SplitN(found[0], "\n", 2)[0])
+		s.serverInfo = first
 		return &first
 	}
 	return nil
@@ -587,7 +597,7 @@ func (d *MssqlDriver) DescribeTable(id, schema, table string) (TableDescription,
 			WHERE sc.name = @p1 AND o.name = @p2 AND o.type IN ('U', 'V')
 			ORDER BY c.column_id`, sql.Named("p1", schema), sql.Named("p2", table))
 		if err != nil {
-			return TableDescription{}, queryError(err, "")
+			return TableDescription{}, s.queryErr(err, "", "describe_table")
 		}
 		defer rows.Close()
 
@@ -602,7 +612,7 @@ func (d *MssqlDriver) DescribeTable(id, schema, table string) (TableDescription,
 				oType                   string
 			)
 			if err := rows.Scan(&name, &typeName, &maxLen, &precision, &scale, &nullable, &defaultValue, &pk, &comment, &oType); err != nil {
-				return TableDescription{}, queryError(err, "")
+				return TableDescription{}, s.queryErr(err, "", "describe_table")
 			}
 			objType = strings.TrimSpace(oType)
 			col := ColumnInfo{
@@ -624,7 +634,7 @@ func (d *MssqlDriver) DescribeTable(id, schema, table string) (TableDescription,
 			columns = append(columns, col)
 		}
 		if err := rows.Err(); err != nil {
-			return TableDescription{}, queryError(err, "")
+			return TableDescription{}, s.queryErr(err, "", "describe_table")
 		}
 		if len(columns) == 0 {
 			return TableDescription{}, &DatabaseError{Code: "query", Message: fmt.Sprintf("table or view %s.%s not found", schema, table)}
@@ -798,7 +808,7 @@ func runQuery(ctx context.Context, s *session, request QueryRequest) (res QueryR
 	started := time.Now()
 	stmt := strings.TrimSpace(request.SQL)
 	result := QueryResult{QueryID: request.QueryID, Columns: []QueryColumn{}, Rows: [][]Value{}}
-	fail := func(err error) (QueryResult, error) { return QueryResult{}, queryError(err, request.QueryID) }
+	fail := func(err error) (QueryResult, error) { return QueryResult{}, s.queryErr(err, request.QueryID, "") }
 	finish := func() (QueryResult, error) {
 		result.InTransaction = s.inTransaction()
 		result.ElapsedMs = time.Since(started).Milliseconds()
@@ -899,7 +909,7 @@ func (d *MssqlDriver) SetAutoCommit(id string, on bool) error {
 	_, err := withSession(d, id, func(s *session) (struct{}, error) {
 		if on {
 			if err := s.end(true); err != nil {
-				return struct{}{}, queryError(err, "")
+				return struct{}{}, s.queryErr(err, "", "commit")
 			}
 		}
 		s.mu.Lock()
@@ -913,7 +923,11 @@ func (d *MssqlDriver) SetAutoCommit(id string, on bool) error {
 func (d *MssqlDriver) endTx(id string, commit bool) error {
 	_, err := withSession(d, id, func(s *session) (struct{}, error) {
 		if err := s.end(commit); err != nil {
-			return struct{}{}, queryError(err, "")
+			op := "rollback"
+			if commit {
+				op = "commit"
+			}
+			return struct{}{}, s.queryErr(err, "", op)
 		}
 		return struct{}{}, nil
 	})

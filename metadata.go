@@ -432,7 +432,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		WHERE c.object_id = CAST(@p1 AS INT)
 		ORDER BY c.column_id`, sql.Named("p1", meta.objID))
 	if err != nil {
-		return "", "", queryError(err, "")
+		return "", "", s.queryErr(err, "", "export_ddl")
 	}
 	defer colRows.Close()
 
@@ -452,7 +452,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 			&name, &typeName, &maxLen, &precision, &scale, &nullable, &identity,
 			&seedVal, &incVal, &defVal, &isComputed, &compDef, &isPersisted, &colDesc,
 		); err != nil {
-			return "", "", queryError(err, "")
+			return "", "", s.queryErr(err, "", "export_ddl")
 		}
 		if cm := nullStrPtr(colDesc); cm != nil {
 			colComments = append(colComments, colComment{column: name, comment: *cm})
@@ -497,7 +497,7 @@ func synthesizeTableDDL(s *session, schema, table string) (tableDDL string, fkDD
 		lines = append(lines, b.String())
 	}
 	if err := colRows.Err(); err != nil {
-		return "", "", queryError(err, "")
+		return "", "", s.queryErr(err, "", "export_ddl")
 	}
 	if len(lines) == 0 {
 		return "", "", &DatabaseError{Code: "query", Message: fmt.Sprintf("table %s.%s not found", schema, table)}
